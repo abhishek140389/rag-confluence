@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "parsed_page",
+  "description": "parse -> chunk. Page split into heading-scoped markdown sections. version=1",
+  "type": "object",
+  "required": ["schema_version", "id", "title", "space_id", "version", "url", "sections"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "minLength": 1},
+    "title": {"type": "string"},
+    "space_id": {"type": "string"},
+    "version": {"type": "integer", "minimum": 1},
+    "url": {"type": "string"},
+    "sections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["heading_path", "markdown"],
+        "additionalProperties": false,
+        "properties": {
+          "heading_path": {"type": "array", "items": {"type": "string"}},
+          "markdown": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

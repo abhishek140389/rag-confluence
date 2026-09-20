@@ -1,0 +1,68 @@
+import json
+
+from parse.__main__ import run
+from parse.storage import parse_storage
+
+
+def test_heading_path_nests_and_resets():
+    html = "<p>intro</p><h1>A</h1><p>a</p><h2>A1</h2><p>a1</p><h2>A2</h2><p>a2</p><h1>B</h1><p>b</p>"
+    got = [(s["heading_path"], s["markdown"]) for s in parse_storage(html, "T")]
+    assert got == [
+        (["T"], "intro"),
+        (["T", "A"], "a"),
+        (["T", "A", "A1"], "a1"),
+        (["T", "A", "A2"], "a2"),
+        (["T", "B"], "b"),
+    ]
+
+
+def test_empty_heading_scopes_are_dropped():
+    assert parse_storage("<h1>A</h1><h1>B</h1><p>x</p>", "T") == [
+        {"heading_path": ["T", "B"], "markdown": "x"}
+    ]
+
+
+def test_code_macro_becomes_fenced_block_with_language():
+    html = (
+        '<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">python</ac:parameter>'
+        "<ac:plain-text-body><![CDATA[print(1 < 2)]]></ac:plain-text-body></ac:structured-macro>"
+    )
+    assert parse_storage(html, "T")[0]["markdown"] == "```python\nprint(1 < 2)\n```"
+
+
+def test_toc_macro_dropped_but_info_panel_body_kept():
+    html = (
+        '<ac:structured-macro ac:name="toc"/>'
+        '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>Read <strong>this</strong></p>'
+        "</ac:rich-text-body></ac:structured-macro>"
+    )
+    assert [s["markdown"] for s in parse_storage(html, "T")] == ["Read **this**"]
+
+
+def test_table_to_markdown_and_pipe_escaped():
+    html = "<table><tr><th>k</th><th>v</th></tr><tr><td>a|b</td><td>1</td></tr></table>"
+    assert parse_storage(html, "T")[0]["markdown"] == "| k | v |\n| --- | --- |\n| a\\|b | 1 |"
+
+
+def test_nested_lists_and_links():
+    html = '<ul><li>one<ul><li>sub</li></ul></li><li><a href="http://x">two</a></li></ul>'
+    assert parse_storage(html, "T")[0]["markdown"] == "- one\n  - sub\n- [two](http://x)"
+
+
+def test_ac_link_uses_page_title():
+    html = '<p>see <ac:link><ri:page ri:content-title="Runbook"/></ac:link></p>'
+    assert parse_storage(html, "T")[0]["markdown"] == "see Runbook"
+
+
+def test_run_writes_contract_valid_output_and_prunes_deleted(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rec = {"schema_version": 1, "id": "1", "title": "T", "space_id": "9", "version": 1,
+           "url": "u", "body_storage": "<h1>A</h1><p>x</p>"}
+    (raw / "1.json").write_text(json.dumps(rec))
+    assert run(tmp_path) == (1, 0)
+    out = json.loads((tmp_path / "parsed" / "1.json").read_text())
+    assert out["sections"] == [{"heading_path": ["T", "A"], "markdown": "x"}]
+    (raw / "1.json").unlink()
+    assert run(tmp_path) == (0, 1)
+    assert not (tmp_path / "parsed" / "1.json").exists()

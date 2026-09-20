@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "raw_page",
+  "description": "ingest -> parse. One live Confluence page, body in storage format. version=1",
+  "type": "object",
+  "required": ["schema_version", "id", "title", "space_id", "version", "url", "body_storage"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "minLength": 1},
+    "title": {"type": "string"},
+    "space_id": {"type": "string"},
+    "version": {"type": "integer", "minimum": 1},
+    "url": {"type": "string"},
+    "body_storage": {"type": "string"}
+  }
+}

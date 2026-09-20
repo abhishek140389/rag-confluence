@@ -1,0 +1,18 @@
+[project]
+name = "rag-parse"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["jsonschema>=4.22", "beautifulsoup4>=4.12"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/parse"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
