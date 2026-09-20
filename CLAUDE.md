@@ -19,3 +19,8 @@ RAG over Confluence Cloud pages. Python 3.12, uv workspace, pgvector. Also a lea
 - Every retrieval or prompt change must record an eval delta (recall@5, MRR) in `plan.md` "Results".
 - Gate tests use mocked HTTP and tmp dirs. Never hit Confluence or Postgres in gate tests.
 - Never log or commit the API token. Only `.env` holds it.
+
+## Code economy
+- Before writing anything, ask if it is necessary. Add no file that an existing one can hold.
+- Reuse existing code. Shared logic goes in one util, not copied per service. Fewer files and less duplication means fewer tokens.
+- `decisions.md` stays plain English for someone new to AI engineering: justify every decision, avoid jargon, define terms.

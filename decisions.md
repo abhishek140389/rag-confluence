@@ -54,7 +54,7 @@ Why split them: if answers are bad, we need to know whether search failed or the
 ## How the code is organised
 **One folder per stage (`services/ingest`, `parse`, ...), talking only through small written formats (`contracts/`).** Each stage can be tested and replaced alone, and a change in one cannot silently break another. If a format changes, it gets a new version and both sides are updated together.
 **Tests use fake network calls.** Fast, never flaky, and never depend on Confluence being up.
-**Small repeated bits (loading a format file, checking data against it) stay copied for now.** Sharing them would tie the stages together. When more than two stages need it, it moves into one small helper.
+**Shared logic lives in one small helper, not copied per stage.** Loading a format file and checking data against it is needed by every stage, so it is written once. Less code to read, test and change.
 **Few files on purpose.** `CLAUDE.md` (rules for the assistant), `plan.md` (status and next steps), this file (the why), one README per stage.
 
 ## Words you will be asked about
