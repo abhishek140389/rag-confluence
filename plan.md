@@ -5,15 +5,7 @@ Goal: answer questions over Confluence with cited page URLs, and learn each RAG 
 Outcome metric: recall@5 on `services/evals/golden.jsonl` (30-50 real questions). Target 0.85 for retrieval before adding the LLM. Faithfulness threshold set when the judge exists.
 
 ## Decisions
-| Choice | Pick | Why |
-|---|---|---|
-| Source | Confluence Cloud REST v2, live | Real data, incremental sync via `version.number` |
-| Vector store | pgvector (HNSW, cosine) | One DB for vectors, metadata filters and full-text |
-| Language | Python | Ecosystem |
-| Embeddings | `bge-small-en-v1.5`, local | No hosted API, free, 384 dims |
-| Keyword search | Postgres `tsvector` (BM25-like) | Avoids a second engine. Revisit if ranking is weak. |
-| Rerank | cross-encoder `bge-reranker-base`, local | Biggest precision gain per effort |
-| LLM | via `services/llm` wrapping local Claude Code | Global rule: no direct hosted API calls |
+All choices and the reasoning are in `decisions.md`. Summary: live Confluence API, pgvector, Python, local embeddings/reranker, LLM only via `services/llm`.
 
 ## Stages
 | # | Service | Output | Status |
@@ -40,14 +32,8 @@ Outcome metric: recall@5 on `services/evals/golden.jsonl` (30-50 real questions)
 - Parse fidelity for `ac:task-list` and `ac:layout`.
 - Scale: what breaks at 1M chunks (HNSW build time and memory, sync duration, rerank latency).
 
-## Interview prep checklist
-- [ ] Why this chunk size? Show the eval sweep.
-- [ ] Vector-only vs hybrid: show a query where each fails.
-- [ ] Retrieval quality vs generation quality: which metric isolates each.
-- [ ] Stale and deleted pages: how the index stays correct.
-- [ ] HNSW vs IVFFlat, cosine vs dot product, embedding dims trade-off.
-- [ ] Hallucination controls in `answer`.
-- [ ] Permissions in RAG: pre-filter vs post-filter.
+## Interview prep
+Questions to practise are at the end of `decisions.md`.
 
 ## Results
 | Date | Change | recall@5 | MRR | Note |

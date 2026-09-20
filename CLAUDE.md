@@ -5,7 +5,7 @@ RAG over Confluence Cloud pages. Python 3.12, uv workspace, pgvector. Also a lea
 ## Layout
 - `services/<name>/`: code, tests, README. Services talk only through `contracts/*.v<N>.schema.json`.
 - `data/`: pipeline artifacts, gitignored. `infra/`: docker compose.
-- Plan, stage status, decisions: `plan.md`. Read it before starting a stage.
+- Stage status and next steps: `plan.md`. Why each choice was made (plain English): `decisions.md`.
 
 ## Commands
 - Setup: `uv sync --all-packages`
