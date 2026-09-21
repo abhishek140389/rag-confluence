@@ -101,10 +101,13 @@ def _blocks(node: Tag):
                 body = child.find("ac:plain-text-body")
                 lang = child.find("ac:parameter", {"ac:name": "language"})
                 yield ("block", f"```{lang.get_text() if lang else ''}\n{body.get_text() if body else ''}\n```")
-            else:  # info/note/panel/expand etc: keep the rich body
+            else:  # info/note/panel/expand etc: keep the rich body, else a plain-text body (noformat)
                 rich = child.find("ac:rich-text-body")
+                plain = child.find("ac:plain-text-body")
                 if rich is not None:
                     yield from _blocks(rich)
+                elif plain is not None and plain.get_text().strip():
+                    yield ("block", f"```\n{plain.get_text()}\n```")
         elif isinstance(child, Tag):
             if child.find(True):
                 yield from _blocks(child)

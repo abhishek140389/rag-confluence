@@ -4,6 +4,7 @@ requires-python = ">=3.12"
 
 [manifest]
 members = [
+    "rag-common",
     "rag-confluence",
     "rag-ingest",
     "rag-parse",
@@ -643,6 +644,25 @@ wheels = [
 ]
 
 [[package]]
+name = "rag-common"
+version = "0.1.0"
+source = { editable = "libs/rag_common" }
+dependencies = [
+    { name = "jsonschema" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "jsonschema", specifier = ">=4.22" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
 name = "rag-confluence"
 version = "0.1.0"
 source = { virtual = "." }
@@ -653,8 +673,8 @@ version = "0.1.0"
 source = { editable = "services/ingest" }
 dependencies = [
     { name = "httpx" },
-    { name = "jsonschema" },
     { name = "langchain-core" },
+    { name = "rag-common" },
 ]
 
 [package.dev-dependencies]
@@ -665,8 +685,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
-    { name = "jsonschema", specifier = ">=4.22" },
     { name = "langchain-core", specifier = ">=1.0" },
+    { name = "rag-common", editable = "libs/rag_common" },
 ]
 
 [package.metadata.requires-dev]
@@ -678,8 +698,8 @@ version = "0.1.0"
 source = { editable = "services/parse" }
 dependencies = [
     { name = "beautifulsoup4" },
-    { name = "jsonschema" },
     { name = "langchain-core" },
+    { name = "rag-common" },
 ]
 
 [package.dev-dependencies]
@@ -690,8 +710,8 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12" },
-    { name = "jsonschema", specifier = ">=4.22" },
     { name = "langchain-core", specifier = ">=1.0" },
+    { name = "rag-common", editable = "libs/rag_common" },
 ]
 
 [package.metadata.requires-dev]
