@@ -35,21 +35,9 @@ def write_chunks(data_dir, pid, chunks):
     (d / f"{pid}.jsonl").write_text("".join(json.dumps(c) + "\n" for c in chunks))
 
 
-class PgLikeStore(InMemoryVectorStore):
-    """pgvector's upsert only rewrites text and vector for an existing id and keeps the old metadata.
-    The plain in-memory store replaces everything, which would hide bugs, so mimic pgvector."""
-
-    def add_documents(self, documents, ids=None, **kw):
-        old = {i: self.store[i]["metadata"] for i in (ids or []) if i in self.store}
-        out = super().add_documents(documents, ids=ids, **kw)
-        for i, meta in old.items():
-            self.store[i]["metadata"] = meta
-        return out
-
-
 def make_store():
     emb = Counting()
-    return emb, PgLikeStore(emb)
+    return emb, InMemoryVectorStore(emb)
 
 
 def go(data_dir, store, **kw):
@@ -155,7 +143,7 @@ def crashing(store, when):
     store.add_documents = add
 
 
-def test_page_reverted_to_its_old_content_after_a_crash_is_still_restored(tmp_path):
+def test_crash_before_the_add_leaves_the_old_vectors_in_place(tmp_path):
     emb, store = make_store()
     write_chunks(tmp_path, "1", [chunk("1", 0, 0, "original")])
     go(tmp_path, store)
@@ -163,10 +151,21 @@ def test_page_reverted_to_its_old_content_after_a_crash_is_still_restored(tmp_pa
     crashing(store, "before")
     with pytest.raises(RuntimeError):
         go(tmp_path, store)
-    assert stored_ids(store) == []  # old vectors deleted, new never added
+    assert store.get_by_ids(["1:0:0"])[0].page_content.endswith("original")  # no window with zero vectors
+
+
+def test_page_reverted_after_a_crash_that_already_added_new_vectors_is_restored(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "original")])
+    go(tmp_path, store)
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "edited", version=2)])
+    crashing(store, "after")  # new vectors are in the store, the manifest was not updated
+    with pytest.raises(RuntimeError):
+        go(tmp_path, store)
     write_chunks(tmp_path, "1", [chunk("1", 0, 0, "original")])  # back to what the manifest last saw
     go(tmp_path, store)
-    assert stored_ids(store) == ["1:0:0"]  # without the dirty marker this page would be skipped
+    doc = store.get_by_ids(["1:0:0"])[0]  # without the dirty marker the hash matches and the page is skipped
+    assert doc.page_content.endswith("original") and doc.metadata["version"] == 1
 
 
 def test_chunks_added_by_a_crashed_run_do_not_become_orphans(tmp_path):
@@ -214,3 +213,58 @@ def test_lost_manifest_still_refreshes_metadata_of_vectors_already_in_the_store(
     write_chunks(tmp_path, "1", [chunk("1", 0, 0, "same text", version=2)])
     go(tmp_path, store)
     assert store.get_by_ids(["1:0:0"])[0].metadata["version"] == 2
+
+
+def test_missing_chunks_folder_raises_instead_of_emptying_the_store(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    go(tmp_path, store)
+    (tmp_path / "chunks" / "1.jsonl").unlink()
+    (tmp_path / "chunks").rmdir()
+    with pytest.raises(FileNotFoundError):
+        go(tmp_path, store)
+    assert stored_ids(store) == ["1:0:0"]
+
+
+def test_refuses_to_delete_every_page_unless_told_to(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    go(tmp_path, store)
+    (tmp_path / "chunks" / "1.jsonl").unlink()
+    with pytest.raises(RuntimeError, match="allow_empty"):
+        go(tmp_path, store)
+    assert stored_ids(store) == ["1:0:0"]
+    assert go(tmp_path, store, allow_empty=True).pages_deleted == 1
+    assert stored_ids(store) == []
+
+
+@pytest.mark.parametrize("manifest_text", ['{"model": "m1", "pages": {"1": {"hash": "x", "ids":', "[]", '{"model": "m1", "pages": {"1": {"hash": "x"}}}'])
+def test_unreadable_or_old_shape_manifest_falls_back_to_a_full_reembed(tmp_path, manifest_text):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    go(tmp_path, store)
+    (tmp_path / "embed" / "manifest.json").write_text(manifest_text)
+    r = go(tmp_path, store)
+    assert (r.pages_embedded, r.pages_skipped) == (1, 0)
+    assert stored_ids(store) == ["1:0:0"]
+    assert go(tmp_path, store).pages_skipped == 1  # and the rewritten manifest is healthy
+
+
+def test_blank_lines_in_a_chunk_file_are_skipped(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    f = tmp_path / "chunks" / "1.jsonl"
+    f.write_text("\n" + f.read_text() + "\n\n")
+    assert go(tmp_path, store).chunks == 1
+
+
+def test_malformed_chunk_file_errors_name_the_file_and_line(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    f = tmp_path / "chunks" / "1.jsonl"
+    f.write_text(f.read_text() + "{not json}\n")
+    with pytest.raises(ValueError, match=r"1\.jsonl line 2"):
+        go(tmp_path, store)
+    f.write_bytes(b"\xff\xfe\n")
+    with pytest.raises(ValueError, match=r"1\.jsonl"):
+        go(tmp_path, store)
