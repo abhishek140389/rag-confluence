@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 
 from ingest.client import ConfluenceClient
 from ingest.sync import sync
@@ -8,18 +9,25 @@ from ingest.sync import sync
 SITE = "https://x.atlassian.net"
 
 
-def make_client(pages: dict[str, int], calls: list[str]):
-    """pages: id -> version. Serves 2 list pages to exercise cursor pagination."""
-    ids = list(pages)
+def make_client(pages: dict[str, int], calls: list[str], spaces: dict[str, str] | None = None):
+    """pages: id -> version, spaces: id -> space id (default "9").
+    Serves 2 list pages to exercise cursor pagination and honours the space-id filter."""
+    spaces = spaces or {}
+
+    def space_of(i):
+        return spaces.get(i, "9")
 
     def handler(req: httpx.Request) -> httpx.Response:
         calls.append(req.url.path + ("?" + req.url.query.decode() if req.url.query else ""))
         if req.url.path == "/wiki/api/v2/pages":
+            sid = req.url.params.get("space-id")
+            ids = [i for i in pages if not sid or space_of(i) == sid]
             cursor = req.url.params.get("cursor")
-            chunk, nxt = (ids[:1], "/wiki/api/v2/pages?cursor=2") if not cursor else (ids[1:], None)
+            nxt_q = "cursor=2" + (f"&space-id={sid}" if sid else "")
+            chunk, nxt = (ids[:1], f"/wiki/api/v2/pages?{nxt_q}") if not cursor else (ids[1:], None)
             body = {
                 "results": [
-                    {"id": i, "title": f"T{i}", "spaceId": "9", "version": {"number": pages[i]}}
+                    {"id": i, "title": f"T{i}", "spaceId": space_of(i), "version": {"number": pages[i]}}
                     for i in chunk
                 ],
                 "_links": {"next": nxt} if nxt else {},
@@ -27,7 +35,7 @@ def make_client(pages: dict[str, int], calls: list[str]):
             return httpx.Response(200, json=body)
         pid = req.url.path.rsplit("/", 1)[1]
         return httpx.Response(200, json={
-            "id": pid, "title": f"T{pid}", "spaceId": "9",
+            "id": pid, "title": f"T{pid}", "spaceId": space_of(pid),
             "version": {"number": pages[pid]},
             "body": {"storage": {"value": f"<p>body {pid} v{pages[pid]}</p>"}},
             "_links": {"webui": f"/spaces/S/pages/{pid}"},
@@ -78,3 +86,100 @@ def test_loader_yields_langchain_documents_only_for_stale_pages():
     assert docs[0].page_content == "<p>body 2 v5</p>"
     assert docs[0].metadata["version"] == 5 and docs[0].metadata["space_id"] == "9"
     assert loader.seen == {"1", "2"} and loader.unchanged == 1
+
+
+def test_space_filtered_sync_does_not_delete_pages_from_other_spaces(tmp_path):
+    spaces = {"1": "A", "2": "B"}
+    sync(make_client({"1": 1, "2": 1}, [], spaces), tmp_path)
+    r = sync(make_client({"1": 1, "2": 1}, [], spaces), tmp_path, space_id="A")
+    assert r.deleted == []
+    assert (tmp_path / "raw" / "2.json").exists()
+
+
+def test_space_filtered_sync_still_deletes_pages_removed_from_its_own_space(tmp_path):
+    sync(make_client({"1": 1, "2": 1, "3": 1}, [], {"1": "A", "2": "A", "3": "B"}), tmp_path)
+    r = sync(make_client({"1": 1, "3": 1}, [], {"1": "A", "3": "B"}), tmp_path, space_id="A")
+    assert r.deleted == ["2"]
+    assert (tmp_path / "raw" / "3.json").exists()
+
+
+def test_empty_listing_never_deletes_anything(tmp_path):
+    sync(make_client({"1": 1}, []), tmp_path)
+    r = sync(make_client({}, []), tmp_path)
+    assert r.deleted == []
+    assert (tmp_path / "raw" / "1.json").exists()
+
+
+def test_old_format_state_is_refetched_not_crashed(tmp_path):
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / "1.json").write_text("{}")
+    (tmp_path / "raw" / "_state.json").write_text('{"1": 1}')  # pre-space-scope format
+    assert sync(make_client({"1": 1}, []), tmp_path).changed == ["1"]
+
+
+# --- client: retries and pagination
+
+def flaky(statuses, retry_after=None, sleeps=None):
+    it = iter(statuses)
+
+    def handler(req):
+        s = next(it)
+        headers = {"Retry-After": retry_after} if retry_after and s == 429 else {}
+        return httpx.Response(s, json={"results": [], "_links": {}}, headers=headers)
+
+    return ConfluenceClient(SITE, "e", "t", transport=httpx.MockTransport(handler), sleep=sleeps.append)
+
+
+def test_429_with_http_date_retry_after_is_retried_not_crashed():
+    sleeps: list[float] = []
+    client = flaky([429, 200], "Wed, 21 Oct 2026 07:28:00 GMT", sleeps)
+    assert list(client.list_page_versions()) == []
+    assert len(sleeps) == 1 and 0 < sleeps[0] <= 60
+
+
+@pytest.mark.parametrize("header,expected", [("5", 5.0), ("9999", 60.0)])
+def test_numeric_retry_after_is_honoured_and_capped(header, expected):
+    sleeps: list[float] = []
+    list(flaky([429, 200], header, sleeps).list_page_versions())
+    assert sleeps == [expected]
+
+
+def test_persistent_5xx_raises_and_does_not_sleep_after_the_last_attempt():
+    sleeps: list[float] = []
+    with pytest.raises(httpx.HTTPStatusError):
+        list(flaky([500, 500, 500, 500], None, sleeps).list_page_versions())
+    assert len(sleeps) == 3
+
+
+def paged_client(next_links):
+    """Call i returns one page and next_links[i] as its next link (none past the end)."""
+    calls, urls = {"n": 0}, []
+
+    def handler(req):
+        urls.append(str(req.url))
+        i, calls["n"] = calls["n"], calls["n"] + 1
+        nxt = next_links[i] if i < len(next_links) else None
+        return httpx.Response(200, json={
+            "results": [{"id": str(i + 1), "title": "t", "spaceId": "9", "version": {"number": 1}}],
+            "_links": {"next": nxt} if nxt else {},
+        })
+
+    return ConfluenceClient(SITE, "e", "t", transport=httpx.MockTransport(handler)), urls
+
+
+def test_absolute_next_link_is_followed():
+    client, urls = paged_client([f"{SITE}/wiki/api/v2/pages?cursor=2", None])
+    assert [m["id"] for m in client.list_page_versions()] == ["1", "2"]
+    assert urls == [f"{SITE}/wiki/api/v2/pages?limit=100&status=current", f"{SITE}/wiki/api/v2/pages?cursor=2"]
+
+
+def test_relative_next_link_is_followed():
+    client, urls = paged_client(["/wiki/api/v2/pages?cursor=2", None])
+    assert [m["id"] for m in client.list_page_versions()] == ["1", "2"]
+    assert urls[1] == f"{SITE}/wiki/api/v2/pages?cursor=2"
+
+
+def test_repeating_next_link_raises_instead_of_looping_forever():
+    client, _ = paged_client(["/wiki/api/v2/pages?cursor=1"] * 5)
+    with pytest.raises(RuntimeError, match="pagination"):
+        list(client.list_page_versions())

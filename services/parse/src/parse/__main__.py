@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from langchain_core.documents import Document
-from rag_common import check, prune
+from rag_common import check, prune, write_atomic
 
 from .storage import StorageToSections
 
@@ -32,7 +32,7 @@ def run(data_dir: Path) -> tuple[int, int]:
             ],
         }
         check(parsed, "parsed_page.v1")
-        (out_dir / f.name).write_text(json.dumps(parsed, ensure_ascii=False))
+        write_atomic(out_dir / f.name, json.dumps(parsed, ensure_ascii=False))
 
     removed = prune(out_dir, live)
     return len(live), removed
