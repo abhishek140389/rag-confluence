@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "retrieval_result",
+  "description": "retrieve -> evals. One line per golden question in data/retrieval/results.jsonl. ranked is best first and may repeat a page (one entry per chunk); evals collapses it to pages. version=1",
+  "type": "object",
+  "required": ["schema_version", "question_id", "ranked"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "question_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+    "ranked": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["page_id", "chunk_id"],
+        "additionalProperties": false,
+        "properties": {
+          "page_id": {"type": "string", "pattern": "^[0-9]+$"},
+          "chunk_id": {"type": "string", "minLength": 1},
+          "score": {"type": "number"}
+        }
+      }
+    }
+  }
+}

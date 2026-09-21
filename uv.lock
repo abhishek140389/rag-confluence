@@ -7,6 +7,7 @@ members = [
     "rag-chunk",
     "rag-common",
     "rag-confluence",
+    "rag-evals",
     "rag-ingest",
     "rag-parse",
 ]
@@ -704,6 +705,25 @@ dev = [{ name = "pytest", specifier = ">=8" }]
 name = "rag-confluence"
 version = "0.1.0"
 source = { virtual = "." }
+
+[[package]]
+name = "rag-evals"
+version = "0.1.0"
+source = { editable = "services/evals" }
+dependencies = [
+    { name = "rag-common" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "rag-common", editable = "libs/rag_common" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
 
 [[package]]
 name = "rag-ingest"

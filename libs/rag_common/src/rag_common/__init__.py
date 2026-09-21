@@ -1,10 +1,10 @@
-"""Helpers every pipeline stage needs: contract validation, atomic writes, pruning stale output."""
+"""Helpers every pipeline stage needs: contract validation, JSONL reading, atomic writes, pruning stale output."""
 import json
 import os
 from functools import lru_cache
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
 
 
 def contracts_dir() -> Path:
@@ -27,8 +27,26 @@ def check(record: dict, name: str) -> None:
     _validator(contracts_dir(), name).validate(record)
 
 
+def load_jsonl(path: Path, contract: str) -> list[dict]:
+    """One JSON object per line, blank lines skipped, each checked against the contract.
+    Errors are ValueError and name the file and line."""
+    records = []
+    for n, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            check(record, contract)
+        except (ValueError, ValidationError) as e:
+            raise ValueError(f"{path.name} line {n}: {getattr(e, 'message', e)}") from e
+        records.append(record)
+    return records
+
+
 def write_atomic(path: Path, text: str) -> None:
-    """Write via a temp file in the same folder, then swap in. A crash never leaves a half-written file."""
+    """Write via a temp file in the same folder, then swap in. A crash never leaves a half-written file.
+    Creates the folder if needed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text)
     try:

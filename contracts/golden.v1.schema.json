@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "golden",
+  "description": "evals input. One question per line in data/golden.jsonl, written by a human (no schema_version field: the version is the file name). expected_page_ids are the pages that answer the question. version=1",
+  "type": "object",
+  "required": ["id", "question", "expected_page_ids"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+    "question": {"type": "string", "minLength": 5},
+    "expected_page_ids": {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+$"}, "minItems": 1, "uniqueItems": true},
+    "notes": {"type": "string"}
+  }
+}
