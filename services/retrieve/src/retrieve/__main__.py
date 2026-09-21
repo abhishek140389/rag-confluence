@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from langchain_core.documents import Document
-from rag_common import check, load_jsonl, write_atomic
+from rag_common import ValidationError, check, load_jsonl, write_atomic
 from rag_store import DEFAULT_DSN
 
 MODES = ("vector", "keyword", "hybrid", "hybrid+rerank")
@@ -28,6 +28,7 @@ FETCH = 30  # candidates asked from each branch, and how many the reranker sees
 TOP = 20  # chunks written per question; evals collapses them to pages
 RRF_K = 60  # the usual constant: dampens how much rank 1 beats rank 2
 RERANK_MODEL = "BAAI/bge-reranker-base"
+MAX_WORD = 64  # longer "words" are hashes or junk, and Postgres refuses words over 2047 characters
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "  # bge's recommended query instruction
 
 
@@ -40,9 +41,12 @@ class Backends:
 
 
 def keyword_query(question: str) -> str:
-    """OR of the question's words, for to_tsquery. Only letters and digits survive, so nothing in the
-    question can act as query syntax. Postgres drops stop words ("how", "the") itself."""
-    return " | ".join(dict.fromkeys(w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", question)))
+    """OR of the question's words, for to_tsquery. Only letters and digits of any language (plus
+    underscore) survive, so nothing in the question can act as query syntax. Postgres drops stop
+    words ("how", "the") itself. Words over MAX_WORD characters, or with no letter or digit, are dropped."""
+    words = (w.lower() for w in re.findall(r"\w{3,}", question)
+             if len(w) <= MAX_WORD and any(c.isalnum() for c in w))
+    return " | ".join(dict.fromkeys(words))
 
 
 def rrf(rankings: list[list[str]], k: int = RRF_K) -> list[tuple[str, float]]:
@@ -59,6 +63,8 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
     """-> [(Document, score)] best first, at most `top`."""
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}, expected one of {MODES}")
+    if fetch < 1 or top < 1:
+        raise ValueError(f"fetch and top must be at least 1 (got fetch={fetch}, top={top})")
     if mode == "hybrid+rerank" and backends.rerank is None:
         raise ValueError("hybrid+rerank needs a reranker")
     docs: dict[str, Document] = {}
@@ -78,6 +84,8 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
     if mode == "hybrid+rerank":
         ranked = ranked[:fetch]
         scores = backends.rerank(question, [docs[i] for i, _ in ranked])
+        if len(scores) != len(ranked):
+            raise ValueError(f"reranker returned {len(scores)} scores for {len(ranked)} candidates")
         ranked = sorted(zip((i for i, _ in ranked), scores), key=lambda kv: -kv[1])  # stable: ties keep fused order
     return [(docs[i], float(s)) for i, s in ranked[:top]]
 
@@ -95,7 +103,10 @@ def run(data_dir: Path, backends: Backends, mode: str, *, fetch: int = FETCH, to
     for q in golden:
         record = {"schema_version": 1, "question_id": q["id"],
                   "ranked": retrieve(q["question"], backends, mode, fetch=fetch, top=top)}
-        check(record, "retrieval_result.v1")
+        try:
+            check(record, "retrieval_result.v1")
+        except ValidationError as e:
+            raise ValueError(f"question {q['id']}: invalid retrieval result ({e.message})") from e
         lines.append(json.dumps(record) + "\n")
     write_atomic(data_dir / "retrieval" / "results.jsonl", "".join(lines))
     return len(golden)

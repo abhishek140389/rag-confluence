@@ -24,6 +24,21 @@ def make_embeddings(model_name: str = MODEL):
     return HuggingFaceEmbeddings(model_name=model_name, encode_kwargs={"normalize_embeddings": True})
 
 
+DUPLICATE_OBJECT = {"42P07", "42710", "42P06"}  # Postgres SQLSTATE: relation, object, schema already exists
+
+
+def _already_exists(error: BaseException | None) -> bool:
+    """True only for Postgres "already exists" errors, decided by the SQLSTATE code found anywhere in
+    the exception chain (SQLAlchemy wraps the driver error in .orig), never by matching message text."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if getattr(error, "sqlstate", None) in DUPLICATE_OBJECT:
+            return True
+        error = getattr(error, "orig", None) or error.__cause__
+    return False
+
+
 def _create(fn: Callable[[], None]) -> bool:
     """Run a CREATE call. False if the object already exists, so every start can retry:
     a run that died after creating the table still gets its indexes next time."""
@@ -31,7 +46,7 @@ def _create(fn: Callable[[], None]) -> bool:
         fn()
         return True
     except Exception as e:
-        if "already exists" not in str(e):
+        if not _already_exists(e):
             raise
         return False
 

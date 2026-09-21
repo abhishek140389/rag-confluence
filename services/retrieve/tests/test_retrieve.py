@@ -164,3 +164,48 @@ def test_missing_golden_file_is_a_clear_error_and_unknown_mode_is_rejected(tmp_p
     assert "golden.jsonl" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         main(["run", "--data-dir", str(tmp_path), "--mode", "magic"])
+
+
+# --- review fixes
+
+def test_keyword_query_keeps_non_english_letters_inside_whole_words():
+    assert keyword_query("Miten VPN-yhteys otetaan käyttöön?") == "miten | vpn | yhteys | otetaan | käyttöön"
+    assert keyword_query("Hur får jag tillgång till servern?") == "hur | får | jag | tillgång | till | servern"
+    assert keyword_query("Åäö") == "åäö"
+
+
+def test_keyword_query_drops_absurdly_long_words_and_words_with_no_letters_or_digits():
+    assert keyword_query("a" * 100 + " hello") == "hello"
+    assert keyword_query("a" * 2100) == ""
+    assert keyword_query("___ hello") == "hello"
+
+
+def test_a_contract_invalid_result_is_a_clean_error_naming_the_question(tmp_path, capsys):
+    write_golden(tmp_path, [("q1", "some question text")])
+    b, _ = backends(vector=["abc:0:0"])  # page id "abc" breaks retrieval_result.v1
+    assert main(["run", "--data-dir", str(tmp_path), "--mode", "vector"], make_backends=lambda *a, **k: b) == 2
+    assert "q1" in capsys.readouterr().err
+    assert not (tmp_path / "retrieval").exists()  # nothing half-written
+
+
+@pytest.mark.parametrize("flag,value", [("--top", "0"), ("--top", "-2"), ("--fetch", "0"), ("--fetch", "-1")])
+def test_top_and_fetch_must_be_positive(tmp_path, capsys, flag, value):
+    write_golden(tmp_path, [("q1", "some question text")])
+    b, _ = backends(vector=["1:0:0", "2:0:0"])
+    assert main(["run", "--data-dir", str(tmp_path), flag, value], make_backends=lambda *a, **k: b) == 2
+    assert "at least 1" in capsys.readouterr().err
+    assert not (tmp_path / "retrieval").exists()
+
+
+def test_search_itself_rejects_non_positive_fetch_and_top():
+    b, _ = backends(vector=["1:0:0"])
+    with pytest.raises(ValueError, match="at least 1"):
+        retrieve("q", b, "vector", top=0)
+    with pytest.raises(ValueError, match="at least 1"):
+        retrieve("q", b, "vector", fetch=0)
+
+
+def test_a_reranker_returning_the_wrong_number_of_scores_is_an_error_not_silent_truncation():
+    b, _ = backends(vector=["1:0:0", "2:0:0", "3:0:0"], rerank=lambda docs: [1.0])
+    with pytest.raises(ValueError, match="scores"):
+        retrieve("q", b, "hybrid+rerank")
