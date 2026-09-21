@@ -1,5 +1,8 @@
 import json
 
+import pytest
+from jsonschema import ValidationError
+
 from rag_chunk.__main__ import run
 
 LONG = " ".join(f"word{i}" for i in range(200))  # ~1.3k chars, splits at size 300
@@ -88,3 +91,33 @@ def test_edited_page_replaces_old_chunks(tmp_path):
     run(tmp_path, chunk_size=300, chunk_overlap=50)
     got = read_chunks(tmp_path)
     assert [(c["text"], c["version"]) for c in got] == [("now short", 2)]
+
+
+def test_path_traversal_id_is_rejected_and_nothing_is_written_outside_chunks(tmp_path):
+    write_page(tmp_path, "1")
+    page = json.loads((tmp_path / "parsed" / "1.json").read_text())
+    (tmp_path / "parsed" / "1.json").write_text(json.dumps({**page, "id": "../evil"}))
+    with pytest.raises(ValidationError):
+        run(tmp_path)
+    assert not (tmp_path / "evil.jsonl").exists()
+    assert list((tmp_path / "chunks").iterdir()) == []
+
+
+def test_id_that_disagrees_with_filename_raises_instead_of_leaving_stale_chunks(tmp_path):
+    write_page(tmp_path, "5")
+    page = json.loads((tmp_path / "parsed" / "5.json").read_text())
+    (tmp_path / "parsed" / "5.json").write_text(json.dumps({**page, "id": "7"}))
+    with pytest.raises(ValueError, match="5.json"):
+        run(tmp_path)
+
+
+def test_empty_heading_path_fails_at_the_input_contract_before_any_chunking(tmp_path):
+    write_page(tmp_path, sections=[{"heading_path": [], "markdown": "x"}])
+    with pytest.raises(ValidationError):
+        run(tmp_path)
+
+
+def test_run_leaves_only_final_files(tmp_path):
+    write_page(tmp_path)
+    run(tmp_path)
+    assert [p.name for p in (tmp_path / "chunks").iterdir()] == ["1.jsonl"]

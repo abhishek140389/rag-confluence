@@ -9,7 +9,7 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from rag_common import check, prune
+from rag_common import check, prune, write_atomic
 
 # ~1600 chars is ~400 tokens for English prose; bge-small reads at most 512 tokens.
 # Token-exact length comes with the embed stage, which owns the tokenizer.
@@ -60,12 +60,14 @@ def run(
     for f in sorted(in_dir.glob("[0-9]*.json")):
         page = json.loads(f.read_text())
         check(page, "parsed_page.v1")
+        if page["id"] != f.stem:  # output is named by id; a mismatch would strand stale chunks
+            raise ValueError(f"{f.name} contains page id {page['id']}")
         chunks = chunk_page(page, splitter)
         for c in chunks:
             check(c, "chunk.v1")
             sizes.append(len(c["text"]))
         name = f"{page['id']}.jsonl"
-        (out_dir / name).write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
+        write_atomic(out_dir / name, "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
         live.add(name)
 
     removed = prune(out_dir, live, "*.jsonl")
