@@ -16,3 +16,6 @@ packages = ["src/rag_common"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"../../contracts" = "rag_common/contracts"
