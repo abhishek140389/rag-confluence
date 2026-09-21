@@ -79,3 +79,26 @@ def test_transformer_emits_section_documents_with_inherited_metadata():
         ("a", ["T", "A"], "7"),
         ("b", ["T", "B"], "7"),
     ]
+
+
+def test_noformat_macro_body_is_kept_as_a_fenced_block():
+    html = (
+        '<ac:structured-macro ac:name="noformat"><ac:plain-text-body><![CDATA[secret config]]>'
+        "</ac:plain-text-body></ac:structured-macro>"
+    )
+    assert parse_storage(html, "T")[0]["markdown"] == "```\nsecret config\n```"
+
+
+def test_parameter_only_macro_adds_no_content():
+    html = '<p>a</p><ac:structured-macro ac:name="status"><ac:parameter ac:name="title">DONE</ac:parameter></ac:structured-macro>'
+    assert [s["markdown"] for s in parse_storage(html, "T")] == ["a"]
+
+
+def test_run_leaves_no_temp_files(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rec = {"schema_version": 1, "id": "1", "title": "T", "space_id": "9", "version": 1,
+           "url": "u", "body_storage": "<p>x</p>"}
+    (raw / "1.json").write_text(json.dumps(rec))
+    run(tmp_path)
+    assert [p.name for p in (tmp_path / "parsed").iterdir()] == ["1.json"]
