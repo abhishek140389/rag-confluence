@@ -7,15 +7,13 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from jsonschema import validate
 from langchain_core.document_loaders import BaseLoader
 from langchain_core.documents import Document
+from rag_common import check
 
 from .client import ConfluenceClient
 
 log = logging.getLogger("ingest")
-
-SCHEMA_PATH = Path(__file__).resolve().parents[4] / "contracts" / "raw_page.v1.schema.json"
 
 
 @dataclass
@@ -66,7 +64,6 @@ def sync(client: ConfluenceClient, data_dir: Path, space_id: str | None = None) 
     raw_dir.mkdir(parents=True, exist_ok=True)
     state_path = raw_dir / "_state.json"
     state: dict[str, int] = json.loads(state_path.read_text()) if state_path.exists() else {}
-    schema = json.loads(SCHEMA_PATH.read_text())
 
     loader = ChangedPagesLoader(
         client,
@@ -76,7 +73,7 @@ def sync(client: ConfluenceClient, data_dir: Path, space_id: str | None = None) 
     result = SyncResult()
     for doc in loader.lazy_load():
         record = {"schema_version": 1, **doc.metadata, "body_storage": doc.page_content}
-        validate(record, schema)
+        check(record, "raw_page.v1")
         (raw_dir / f"{record['id']}.json").write_text(json.dumps(record, ensure_ascii=False))
         state[record["id"]] = record["version"]
         result.changed.append(record["id"])
