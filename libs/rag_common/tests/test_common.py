@@ -4,7 +4,7 @@ import os
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
 
-from rag_common import check, contracts_dir, prune, write_atomic
+from rag_common import check, contracts_dir, load_jsonl, prune, write_atomic
 
 RAW = {"schema_version": 1, "id": "1", "title": "T", "space_id": "9", "version": 1,
        "url": "u", "body_storage": "<p>x</p>"}
@@ -79,3 +79,24 @@ def test_write_atomic_keeps_old_file_if_the_swap_fails(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         write_atomic(f, "new")
     assert f.read_text() == "old"
+
+
+def test_write_atomic_creates_missing_folders(tmp_path):
+    f = tmp_path / "a" / "b" / "1.json"
+    write_atomic(f, "x")
+    assert f.read_text() == "x"
+
+
+GOLDEN = {"id": "q1", "question": "what is the thing here", "expected_page_ids": ["1"]}
+
+
+def test_load_jsonl_skips_blank_lines_and_names_file_and_line_on_errors(tmp_path):
+    f = tmp_path / "golden.jsonl"
+    f.write_text("\n" + json.dumps(GOLDEN) + "\n\n{broken\n")
+    with pytest.raises(ValueError, match=r"golden\.jsonl line 4"):
+        load_jsonl(f, "golden.v1")
+    f.write_text(json.dumps({**GOLDEN, "expected_page_ids": ["not-a-number"]}) + "\n")
+    with pytest.raises(ValueError, match=r"golden\.jsonl line 1"):
+        load_jsonl(f, "golden.v1")
+    f.write_text("\n" + json.dumps(GOLDEN) + "\n\n")
+    assert len(load_jsonl(f, "golden.v1")) == 1
