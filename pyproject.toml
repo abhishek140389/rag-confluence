@@ -6,7 +6,7 @@ dependencies = []
 
 [tool.uv.workspace]
 members = ["services/*", "libs/*"]
-exclude = ["services/embed"]
+exclude = ["services/embed", "services/retrieve", "libs/rag_store"]
 
 [tool.pytest.ini_options]
 addopts = "-q"
