@@ -127,3 +127,19 @@ def test_an_empty_golden_set_is_an_error_not_a_pass(tmp_path, capsys):
     setup(tmp_path, [], [])
     assert main(["score", "--data-dir", str(tmp_path)]) == 2
     assert "no questions" in capsys.readouterr().err
+
+
+def test_k_must_be_at_least_1_and_is_a_usage_error_not_a_score(tmp_path):
+    setup(tmp_path, [g("q1", ["1"])], [r("q1", ["1"])])
+    for bad in ("0", "-1"):
+        with pytest.raises(SystemExit) as e:
+            main(["score", "--data-dir", str(tmp_path), "--k", bad])
+        assert e.value.code == 2
+    assert not (tmp_path / "evals").exists()  # nothing was scored or written
+
+
+def test_a_chunk_file_with_only_blank_lines_counts_as_a_page_without_chunks(tmp_path):
+    write_jsonl(tmp_path / "1.jsonl", [{"x": 1}])
+    (tmp_path / "2.jsonl").write_text("\n   \n\n")  # non-zero size, no chunks
+    found = "\n".join(problems([g("q1", ["2"])], tmp_path))
+    assert "no chunks" in found and "2" in found
