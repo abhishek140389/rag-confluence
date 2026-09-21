@@ -11,10 +11,10 @@ from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from rag_common import check, prune, write_atomic
 
-# ~1600 chars is ~400 tokens for English prose; bge-small reads at most 512 tokens.
+# ~1200 chars is ~300 tokens for English prose; bge-small reads at most 512 tokens (1600 chars overshot on 2 of 40 real chunks).
 # Token-exact length comes with the embed stage, which owns the tokenizer.
-CHUNK_SIZE = 1600
-CHUNK_OVERLAP = 200
+CHUNK_SIZE = 1200
+CHUNK_OVERLAP = 150
 META = ("title", "space_id", "version", "url")
 
 log = logging.getLogger("chunk")
