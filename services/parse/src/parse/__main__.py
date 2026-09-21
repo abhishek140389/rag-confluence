@@ -4,8 +4,11 @@ import os
 from pathlib import Path
 
 from jsonschema import validate
+from langchain_core.documents import Document
 
-from .storage import parse_storage
+from .storage import StorageToSections
+
+META = ("id", "title", "space_id", "version", "url")
 
 CONTRACTS = Path(__file__).resolve().parents[4] / "contracts"
 
@@ -17,15 +20,20 @@ def run(data_dir: Path) -> tuple[int, int]:
     raw_schema = json.loads((CONTRACTS / "raw_page.v1.schema.json").read_text())
     out_schema = json.loads((CONTRACTS / "parsed_page.v1.schema.json").read_text())
 
+    transformer = StorageToSections()
     live = set()
     for f in sorted(raw_dir.glob("[0-9]*.json")):
         raw = json.loads(f.read_text())
         validate(raw, raw_schema)
         live.add(f.name)
+        doc = Document(page_content=raw["body_storage"], metadata={k: raw[k] for k in META})
         parsed = {
             "schema_version": 1,
-            **{k: raw[k] for k in ("id", "title", "space_id", "version", "url")},
-            "sections": parse_storage(raw["body_storage"], raw["title"]),
+            **doc.metadata,
+            "sections": [
+                {"heading_path": d.metadata["heading_path"], "markdown": d.page_content}
+                for d in transformer.transform_documents([doc])
+            ],
         }
         validate(parsed, out_schema)
         (out_dir / f.name).write_text(json.dumps(parsed, ensure_ascii=False))

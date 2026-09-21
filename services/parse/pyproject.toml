@@ -2,7 +2,7 @@
 name = "rag-parse"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["jsonschema>=4.22", "beautifulsoup4>=4.12"]
+dependencies = ["langchain-core>=1.0", "jsonschema>=4.22", "beautifulsoup4>=4.12"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

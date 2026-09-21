@@ -66,3 +66,16 @@ def test_run_writes_contract_valid_output_and_prunes_deleted(tmp_path):
     (raw / "1.json").unlink()
     assert run(tmp_path) == (0, 1)
     assert not (tmp_path / "parsed" / "1.json").exists()
+
+
+def test_transformer_emits_section_documents_with_inherited_metadata():
+    from langchain_core.documents import Document
+
+    from parse.storage import StorageToSections
+
+    doc = Document(page_content="<h1>A</h1><p>a</p><h1>B</h1><p>b</p>", metadata={"id": "7", "title": "T"})
+    out = StorageToSections().transform_documents([doc])
+    assert [(d.page_content, d.metadata["heading_path"], d.metadata["id"]) for d in out] == [
+        ("a", ["T", "A"], "7"),
+        ("b", ["T", "B"], "7"),
+    ]

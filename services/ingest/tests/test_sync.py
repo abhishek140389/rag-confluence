@@ -67,3 +67,14 @@ def test_missing_raw_file_forces_refetch_even_if_state_matches(tmp_path):
     (tmp_path / "raw" / "1.json").unlink()
     r = sync(make_client({"1": 1, "2": 1}, []), tmp_path)
     assert r.changed == ["1"]
+
+
+def test_loader_yields_langchain_documents_only_for_stale_pages():
+    from ingest.sync import ChangedPagesLoader
+
+    loader = ChangedPagesLoader(make_client({"1": 1, "2": 5}, []), lambda pid, v: pid == "1")
+    docs = list(loader.lazy_load())
+    assert [d.metadata["id"] for d in docs] == ["2"]
+    assert docs[0].page_content == "<p>body 2 v5</p>"
+    assert docs[0].metadata["version"] == 5 and docs[0].metadata["space_id"] == "9"
+    assert loader.seen == {"1", "2"} and loader.unchanged == 1

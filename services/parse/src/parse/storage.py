@@ -1,7 +1,10 @@
 """Confluence storage format (XHTML + ac:/ri: macros) -> heading-scoped markdown sections."""
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from bs4 import BeautifulSoup, CData, Comment, NavigableString, Tag
+from langchain_core.documents import BaseDocumentTransformer, Document
 
 # macros with no retrievable content
 DROP_MACROS = {"toc", "children", "pagetree", "recently-updated", "livesearch", "excerpt-include"}
@@ -137,3 +140,15 @@ def parse_storage(html: str, title: str) -> list[dict]:
             buf.append(item[1])
     flush()
     return sections
+
+
+class StorageToSections(BaseDocumentTransformer):
+    """Document(page_content=storage html, metadata has title) -> one Document per heading section.
+    Metadata is inherited plus heading_path, so LangChain splitters can run on the output as-is."""
+
+    def transform_documents(self, documents: Sequence[Document], **kwargs) -> Sequence[Document]:
+        return [
+            Document(page_content=s["markdown"], metadata={**d.metadata, "heading_path": s["heading_path"]})
+            for d in documents
+            for s in parse_storage(d.page_content, d.metadata["title"])
+        ]
