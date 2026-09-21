@@ -1434,6 +1434,9 @@ requires-dist = [
     { name = "sentence-transformers", specifier = ">=3" },
 ]
 
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
 [[package]]
 name = "referencing"
 version = "0.37.0"
