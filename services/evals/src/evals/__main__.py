@@ -50,12 +50,18 @@ def score(golden: list[dict], results: list[dict], k: int = K) -> dict:
     return {"k": k, "questions": n, "recall_at_k": hits / n, "mrr": reciprocal / n, "misses": misses}
 
 
+def _has_chunks(f: Path) -> bool:
+    """True if the file has at least one non-blank line (a file of only whitespace has no chunks)."""
+    with f.open() as lines:
+        return any(line.strip() for line in lines)
+
+
 def problems(golden: list[dict], chunks_dir: Path) -> list[str]:
     """Golden-set mistakes that would silently drag the score down: duplicate question ids and
     expected pages that are not in the corpus (typo, deleted) or produced no chunks."""
     files = list(chunks_dir.glob("[0-9]*.jsonl"))
-    corpus = {f.stem for f in files if f.stat().st_size}
-    empty = {f.stem for f in files if not f.stat().st_size}
+    corpus = {f.stem for f in files if _has_chunks(f)}
+    empty = {f.stem for f in files} - corpus
     found, seen = [], set()
     for q in golden:
         if q["id"] in seen:
@@ -77,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--k", type=int, default=K)
     ap.add_argument("--min-recall", type=float, default=MIN_RECALL)
     a = ap.parse_args(argv)
+    if a.k < 1:
+        ap.error("--k must be at least 1")
     d = a.data_dir
     try:
         golden = load_jsonl(d / "golden.jsonl", "golden.v1")
