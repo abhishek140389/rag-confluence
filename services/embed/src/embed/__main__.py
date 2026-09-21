@@ -15,13 +15,9 @@ from pathlib import Path
 from langchain_core.documents import Document
 from langchain_core.vectorstores import VectorStore
 from rag_common import check, write_atomic
+from rag_store import DEFAULT_DSN, MODEL
 
-MODEL = "BAAI/bge-small-en-v1.5"  # 384 dims, reads at most 512 tokens
-MAX_TOKENS = 512
-TABLE = "chunks"
-# Columns filterable in SQL (space filter now, permissions later). Everything else, including
-# heading_path, goes into the store's JSON metadata column.
-COLUMNS = (("page_id", "TEXT"), ("space_id", "TEXT"), ("version", "INTEGER"), ("url", "TEXT"), ("title", "TEXT"))
+MAX_TOKENS = 512  # what MODEL reads; longer chunks are truncated by the model
 
 log = logging.getLogger("embed")
 
@@ -163,42 +159,14 @@ def run(
     return r
 
 
-def _create(fn: Callable[[], None]) -> bool:
-    """Run a CREATE call. False if the object already exists, so every start can retry:
-    a run that died after creating the table still gets its indexes next time."""
-    try:
-        fn()
-        return True
-    except Exception as e:
-        if "already exists" not in str(e):
-            raise
-        return False
-
-
 def build_store(dsn: str, model_name: str = MODEL):
-    """Real wiring: local embedding model + pgvector table (HNSW cosine index, keyword column).
+    """Real wiring: local embedding model + the pgvector table (rag_store owns its shape).
     Returns (store, count_tokens, created); created=True means the table is new and empty.
-    Both indexes are ensured on every start, not only when the table is created.
     Heavy imports live here so gate tests stay fast."""
-    from langchain_huggingface import HuggingFaceEmbeddings
-    from langchain_postgres import Column, PGEngine, PGVectorStore
-    from langchain_postgres.v2.hybrid_search_config import HybridSearchConfig, reciprocal_rank_fusion
-    from langchain_postgres.v2.indexes import HNSWIndex
+    from rag_store import make_embeddings, open_store
 
-    emb = HuggingFaceEmbeddings(model_name=model_name, encode_kwargs={"normalize_embeddings": True})
-    engine = PGEngine.from_connection_string(dsn)
-    hybrid = HybridSearchConfig(fusion_function=reciprocal_rank_fusion)
-    created = _create(lambda: engine.init_vectorstore_table(
-        TABLE, len(emb.embed_query("dimension probe")),
-        id_column=Column("chunk_id", "TEXT", nullable=False),  # default is UUID; ours are "page:sec:idx"
-        metadata_columns=[Column(n, t) for n, t in COLUMNS], hybrid_search_config=hybrid,
-    ))
-    store = PGVectorStore.create_sync(
-        engine, emb, TABLE, id_column="chunk_id", metadata_columns=[n for n, _ in COLUMNS],
-        hybrid_search_config=hybrid,
-    )
-    _create(lambda: store.apply_vector_index(HNSWIndex()))
-    _create(store.apply_hybrid_search_index)  # GIN index on the keyword column
+    emb = make_embeddings(model_name)
+    store, created = open_store(dsn, emb, writer=True)
     tokenizer = emb._client.tokenizer
     return store, lambda text: len(tokenizer(text)["input_ids"]), created
 
@@ -207,7 +175,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     data_dir = Path(os.environ.get("DATA_DIR", "data"))
     store, count_tokens, created = build_store(
-        os.environ.get("DATABASE_URL", "postgresql+asyncpg://rag:rag@localhost:5432/rag")
+        os.environ.get("DATABASE_URL", DEFAULT_DSN)
     )
     if created:  # empty table (new database, or dropped): a leftover manifest would skip everything
         (data_dir / "embed" / "manifest.json").unlink(missing_ok=True)

@@ -1398,10 +1398,8 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "langchain-core" },
-    { name = "langchain-huggingface" },
-    { name = "langchain-postgres" },
     { name = "rag-common" },
-    { name = "sentence-transformers" },
+    { name = "rag-store" },
 ]
 
 [package.dev-dependencies]
@@ -1412,9 +1410,27 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "langchain-core", specifier = ">=1.0" },
+    { name = "rag-common", editable = "../../libs/rag_common" },
+    { name = "rag-store", editable = "../../libs/rag_store" },
+]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "rag-store"
+version = "0.1.0"
+source = { editable = "../../libs/rag_store" }
+dependencies = [
+    { name = "langchain-huggingface" },
+    { name = "langchain-postgres" },
+    { name = "sentence-transformers" },
+]
+
+[package.metadata]
+requires-dist = [
     { name = "langchain-huggingface", specifier = ">=1.0" },
     { name = "langchain-postgres", specifier = ">=0.0.18" },
-    { name = "rag-common", editable = "../../libs/rag_common" },
     { name = "sentence-transformers", specifier = ">=3" },
 ]
 
