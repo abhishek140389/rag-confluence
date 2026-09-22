@@ -6,9 +6,21 @@ from rag_common.redact import redact
 def test_url_credentials_are_redacted_but_the_rest_of_the_url_survives():
     text = "git remote add adobe https://mukesh-fake:oxfgu4ask7ahyzlbxfakefaketoken@git.cloudmanager.adobe.com/org/repo/"
     clean, found = redact(text)
-    assert "oxfgu4ask7ahyzlbxfaketoken" not in clean and "mukesh-fake" not in clean
+    assert "oxfgu4ask7ahyzlbxfakefaketoken" not in clean and "mukesh-fake" not in clean
     assert "[REDACTED:url-credentials]@git.cloudmanager.adobe.com/org/repo/" in clean
     assert found == ["url-credentials"]
+
+
+def test_url_credentials_with_an_at_sign_or_slash_inside_the_password_is_still_fully_redacted():
+    clean, found = redact("https://user:p@ss@host.example.com/x")
+    assert clean == "https://[REDACTED:url-credentials]@host.example.com/x" and found == ["url-credentials"]
+    clean, found = redact("https://user:pa/ss123456@host.example.com/x")
+    assert clean == "https://[REDACTED:url-credentials]@host.example.com/x" and found == ["url-credentials"]
+
+
+def test_url_credentials_with_an_empty_username_is_still_redacted():
+    clean, found = redact("https://:glpat-abcdefghijklmnop@gitlab.example.com/x")
+    assert "glpat-abcdefghijklmnop" not in clean and found == ["url-credentials"]
 
 
 def test_sonarqube_token_in_a_login_argument_is_redacted():
@@ -44,6 +56,23 @@ def test_private_key_block_is_redacted_across_multiple_lines():
     assert found == ["private-key"]
 
 
+def test_private_key_with_no_matching_end_is_still_redacted_to_the_end_of_the_text():
+    text = "before\n-----BEGIN RSA PRIVATE KEY-----\ntruncated key data with no end marker"
+    clean, found = redact(text)
+    assert clean == "before\n[REDACTED:private-key]" and found == ["private-key"]
+
+
+def test_private_key_scan_stays_fast_on_a_realistically_large_page_with_stray_begin_lines():
+    import time
+    # a generously large real page (100KB) with a handful of stray BEGIN markers and no END;
+    # a page with thousands of such markers is not a realistic shape and is a documented residual
+    # limit (see redact.py's module docstring), not something this test tries to cover
+    text = "normal page content here. " * 3000 + "-----BEGIN RSA PRIVATE KEY-----\n" * 100
+    start = time.monotonic()
+    redact(text)
+    assert time.monotonic() - start < 2.0
+
+
 def test_jwt_is_redacted():
     fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.fakefakefakefakefakefakefakefake"
     clean, found = redact(f"Authorization: Bearer {fake_jwt}")
@@ -55,6 +84,27 @@ def test_labelled_secret_assignment_is_redacted():
         clean, found = redact(f"{label} = supersecretvalue123")
         assert "supersecretvalue123" not in clean, label
         assert found == ["labelled-secret"], label
+
+
+def test_env_style_and_json_style_labelled_secrets_are_redacted():
+    clean, found = redact("DB_PASSWORD=hunter2hunter2")
+    assert "hunter2hunter2" not in clean and found == ["labelled-secret"]
+    clean, found = redact("access_token=abcdefgh12345678")
+    assert "abcdefgh12345678" not in clean and found == ["labelled-secret"]
+    clean, found = redact('{"password": "hunter2hunter2"}')
+    assert "hunter2hunter2" not in clean and found == ["labelled-secret"]
+
+
+def test_labelled_secret_does_not_cross_a_newline_into_the_next_line():
+    text = "Token:\nConfigurationManagement section follows"
+    clean, found = redact(text)
+    assert clean == text and found == []  # "Token:" with nothing on its own line is not a value
+
+
+def test_labelled_secret_stops_before_an_adjacent_closing_tag():
+    clean, found = redact("password = hunter2hunter2</code> more text")
+    assert clean == "password = [REDACTED:labelled-secret]</code> more text"
+    assert found == ["labelled-secret"]
 
 
 def test_two_secrets_side_by_side_are_both_redacted():
@@ -69,6 +119,23 @@ def test_redaction_is_idempotent():
     once, _ = redact(text)
     twice, found_twice = redact(once)
     assert once == twice and found_twice == []
+
+
+def test_a_page_that_already_mentions_the_redaction_marker_still_gets_a_real_secret_redacted():
+    # a page explaining redaction, that also happens to hold a real secret in the same text
+    text = "Example output looks like [REDACTED:example]. Also: password=realsecret123"
+    clean, found = redact(text)
+    assert "realsecret123" not in clean and found == ["labelled-secret"]
+    assert "[REDACTED:example]" in clean  # unrelated pre-existing bracket text is left alone
+
+
+def test_an_earlier_patterns_redaction_is_not_re_matched_and_swallowed_by_a_later_pattern():
+    # url-credentials runs before labelled-secret; the marker it leaves behind must not then look
+    # like an 8+ character "value" to the password= pattern, which would eat the whole host too
+    text = "password=https://u:pw12345678@host.example.com/x"
+    clean, found = redact(text)
+    assert clean == "password=https://[REDACTED:url-credentials]@host.example.com/x"
+    assert found == ["url-credentials"]  # not also "labelled-secret"
 
 
 def test_secret_inside_a_markdown_link_is_redacted():

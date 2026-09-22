@@ -277,3 +277,21 @@ def test_a_chunk_still_containing_a_secret_is_refused_before_touching_the_store(
     with pytest.raises(ValueError, match="secret"):
         go(tmp_path, store)
     assert stored_ids(store) == []
+
+
+def test_a_secret_in_the_heading_path_is_also_refused_not_just_in_the_text(tmp_path):
+    emb, store = make_store()
+    bad = chunk("1", 0, 0, "ordinary text", heading=("T", "password=realsecret123"))
+    write_chunks(tmp_path, "1", [bad])
+    with pytest.raises(ValueError, match="secret"):
+        go(tmp_path, store)
+    assert stored_ids(store) == []
+
+
+def test_a_secret_in_the_title_field_is_also_refused_not_just_in_the_text(tmp_path):
+    emb, store = make_store()
+    bad = {**chunk("1", 0, 0, "ordinary text"), "title": "password=realsecret123"}
+    write_chunks(tmp_path, "1", [bad])
+    with pytest.raises(ValueError, match="secret"):
+        go(tmp_path, store)
+    assert stored_ids(store) == []

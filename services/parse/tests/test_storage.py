@@ -121,6 +121,19 @@ def test_run_redacts_secrets_from_sections_and_logs_no_values(tmp_path, caplog):
     assert "redacted=1" in caplog.text
 
 
+def test_run_redacts_a_secret_in_the_page_title_itself(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rec = {"schema_version": 1, "id": "1", "title": "password=realsecret123 setup notes",
+           "space_id": "9", "version": 1, "url": "u", "body_storage": "<p>x</p>"}
+    (raw / "1.json").write_text(json.dumps(rec))
+    run(tmp_path)
+    out = json.loads((tmp_path / "parsed" / "1.json").read_text())
+    assert "realsecret123" not in out["title"]
+    assert "[REDACTED:labelled-secret]" in out["title"]
+    assert out["sections"][0]["heading_path"][0] == out["title"]  # both copies stay consistent
+
+
 def test_run_does_not_log_redacted_when_nothing_found(tmp_path, caplog):
     raw = tmp_path / "raw"
     raw.mkdir()

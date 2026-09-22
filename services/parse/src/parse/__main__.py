@@ -36,8 +36,14 @@ def run(data_dir: Path) -> tuple[int, int]:
         raw = json.loads(f.read_text())
         check(raw, "raw_page.v1")
         live.add(f.name)
-        doc = Document(page_content=raw["body_storage"], metadata={k: raw[k] for k in META})
-        sections, redacted_kinds = [], []
+        # The title also flows through unchanged into chunk.v1's title column and pgvector, so it
+        # needs its own redaction pass; each section's heading_path[0] is redacted separately below
+        # and kept in sync with this so the two copies never disagree.
+        title, redacted_kinds = redact(raw["title"])
+        meta = {k: raw[k] for k in META}
+        meta["title"] = title
+        doc = Document(page_content=raw["body_storage"], metadata=meta)
+        sections = []
         for d in transformer.transform_documents([doc]):
             section, found = _redact_section({"heading_path": d.metadata["heading_path"], "markdown": d.page_content})
             sections.append(section)
