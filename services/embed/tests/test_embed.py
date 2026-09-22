@@ -268,3 +268,12 @@ def test_malformed_chunk_file_errors_name_the_file_and_line(tmp_path):
     f.write_bytes(b"\xff\xfe\n")
     with pytest.raises(ValueError, match=r"1\.jsonl"):
         go(tmp_path, store)
+
+
+def test_a_chunk_still_containing_a_secret_is_refused_before_touching_the_store(tmp_path):
+    emb, store = make_store()
+    bad = chunk("1", 0, 0, "run: git clone https://user:oxfgu4ask7ahyzlbxfaketoken@git.example.com/r")
+    write_chunks(tmp_path, "1", [bad])
+    with pytest.raises(ValueError, match="secret"):
+        go(tmp_path, store)
+    assert stored_ids(store) == []

@@ -1,0 +1,119 @@
+from rag_common.redact import redact
+
+# Values below are synthetic fakes, not real secrets, shaped to match each pattern.
+
+
+def test_url_credentials_are_redacted_but_the_rest_of_the_url_survives():
+    text = "git remote add adobe https://mukesh-fake:oxfgu4ask7ahyzlbxfakefaketoken@git.cloudmanager.adobe.com/org/repo/"
+    clean, found = redact(text)
+    assert "oxfgu4ask7ahyzlbxfaketoken" not in clean and "mukesh-fake" not in clean
+    assert "[REDACTED:url-credentials]@git.cloudmanager.adobe.com/org/repo/" in clean
+    assert found == ["url-credentials"]
+
+
+def test_sonarqube_token_in_a_login_argument_is_redacted():
+    text = "mvn sonar:sonar -Dsonar.projectKey=AEMCommerce -Dsonar.login=sqp_7a0bb96882bb927fbbfc847efbfd7028cead546a"
+    clean, found = redact(text)
+    assert "sqp_7a0bb96882bb927fbbfc847efbfd7028cead546a" not in clean
+    assert "-Dsonar.login=[REDACTED:sonarqube-token]" in clean
+    assert found == ["sonarqube-token"]
+
+
+def test_github_token_is_redacted():
+    for prefix in ("ghp", "gho", "ghu", "ghs", "ghr"):
+        clean, found = redact(f"remote: {prefix}_" + "a" * 36)
+        assert f"{prefix}_" not in clean
+        assert found == ["github-token"]
+
+
+def test_aws_access_key_is_redacted():
+    clean, found = redact("export AWS_ACCESS_KEY_ID=AKIAABCDEFGHIJKLMNOP")
+    assert "AKIAABCDEFGHIJKLMNOP" not in clean and found == ["aws-access-key"]
+
+
+def test_slack_token_is_redacted():
+    clean, found = redact("webhook uses xoxb-1234567890-abcdefghijklmnop")
+    assert "xoxb-1234567890" not in clean and found == ["slack-token"]
+
+
+def test_private_key_block_is_redacted_across_multiple_lines():
+    text = "config:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAfakefakefakefakefakefake\nmore fake key data here\n-----END RSA PRIVATE KEY-----\ndone"
+    clean, found = redact(text)
+    assert "MIIEpAIBAAKCAQEA" not in clean
+    assert "[REDACTED:private-key]" in clean and "config:" in clean and "done" in clean
+    assert found == ["private-key"]
+
+
+def test_jwt_is_redacted():
+    fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.fakefakefakefakefakefakefakefake"
+    clean, found = redact(f"Authorization: Bearer {fake_jwt}")
+    assert fake_jwt not in clean and found == ["jwt"]
+
+
+def test_labelled_secret_assignment_is_redacted():
+    for label in ("password", "passwd", "pwd", "secret", "token", "api_key", "api-key", "apikey"):
+        clean, found = redact(f"{label} = supersecretvalue123")
+        assert "supersecretvalue123" not in clean, label
+        assert found == ["labelled-secret"], label
+
+
+def test_two_secrets_side_by_side_are_both_redacted():
+    text = "password=abcdef123456 and token=ghijkl789012"
+    clean, found = redact(text)
+    assert "abcdef123456" not in clean and "ghijkl789012" not in clean
+    assert found == ["labelled-secret", "labelled-secret"]
+
+
+def test_redaction_is_idempotent():
+    text = "-Dsonar.login=sqp_7a0bb96882bb927fbbfc847efbfd7028cead546a"
+    once, _ = redact(text)
+    twice, found_twice = redact(once)
+    assert once == twice and found_twice == []
+
+
+def test_secret_inside_a_markdown_link_is_redacted():
+    text = "See [adobe repo](https://user:oxfgu4ask7ahyzlbxfaketoken@git.cloudmanager.adobe.com/org/repo/)"
+    clean, found = redact(text)
+    assert "oxfgu4ask7ahyzlbxfaketoken" not in clean and found == ["url-credentials"]
+
+
+# --- must NOT be redacted (false-positive guards)
+
+def test_a_short_value_after_a_secret_label_is_left_alone():
+    clean, found = redact("password = abc")
+    assert clean == "password = abc" and found == []
+
+
+def test_sonarqube_pattern_needs_at_least_20_hex_characters():
+    clean, found = redact("id sqp_abc123 is not a real token shape")
+    assert clean == "id sqp_abc123 is not a real token shape" and found == []
+
+
+def test_url_with_no_credentials_is_left_alone():
+    text = "See https://www.jenkins.io/download/ and http://localhost:8080/ for setup."
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_the_word_password_alone_in_prose_is_left_alone():
+    text = "Enter your username and password, then click on Submit button."
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_a_lone_long_hash_with_no_secret_label_nearby_is_left_alone():
+    text = "commit abc123def456abc123def456abc123def456abcd fixed the build"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_base64_image_data_is_left_alone():
+    text = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA" + "A" * 60
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_page_ids_and_ordinary_confluence_urls_are_left_alone():
+    text = "See https://abhishek1403.atlassian.net/wiki/spaces/WS1/pages/2424861/Jenkins+Pipeline"
+    clean, found = redact(text)
+    assert clean == text and found == []
