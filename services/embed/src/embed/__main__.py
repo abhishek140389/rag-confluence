@@ -15,6 +15,7 @@ from pathlib import Path
 from langchain_core.documents import Document
 from langchain_core.vectorstores import VectorStore
 from rag_common import check, write_atomic
+from rag_common.redact import redact
 from rag_store import DEFAULT_DSN, MODEL
 
 MAX_TOKENS = 512  # what MODEL reads; longer chunks are truncated by the model
@@ -108,6 +109,13 @@ def run(
             check(c, "chunk.v1")
             if c["page_id"] != pid:
                 raise ValueError(f"{f.name} contains a chunk of page {c['page_id']}")
+            # Second line of defence: parse should already have redacted this. A match here means
+            # a gap upstream, so refuse rather than silently store or fix it (never log the value).
+            # Checks everything that actually reaches the store or a search result: embed_text
+            # (heading_path + text, what is embedded and keyword-indexed) plus the title column.
+            _, found = redact(embed_text(c) + "\n" + c["title"])
+            if found:
+                raise ValueError(f"{c['chunk_id']}: still contains a secret ({found[0]}); parse should redact this")
         live.add(pid)
 
         digest = hashlib.sha256(raw).hexdigest()

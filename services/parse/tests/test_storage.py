@@ -102,3 +102,45 @@ def test_run_leaves_no_temp_files(tmp_path):
     (raw / "1.json").write_text(json.dumps(rec))
     run(tmp_path)
     assert [p.name for p in (tmp_path / "parsed").iterdir()] == ["1.json"]
+
+
+def test_run_redacts_secrets_from_sections_and_logs_no_values(tmp_path, caplog):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    html = "<h1>Setup</h1><p>run: git remote add x https://user:oxfgu4ask7ahyzlbxfaketoken@git.example.com/r</p>"
+    rec = {"schema_version": 1, "id": "1", "title": "T", "space_id": "9", "version": 1, "url": "u", "body_storage": html}
+    (raw / "1.json").write_text(json.dumps(rec))
+    import logging
+    caplog.set_level(logging.INFO)
+    run(tmp_path)
+    out = json.loads((tmp_path / "parsed" / "1.json").read_text())
+    text = json.dumps(out)
+    assert "oxfgu4ask7ahyzlbxfaketoken" not in text
+    assert "[REDACTED:url-credentials]" in text
+    assert "oxfgu4ask7ahyzlbxfaketoken" not in caplog.text  # the value itself is never logged
+    assert "redacted=1" in caplog.text
+
+
+def test_run_redacts_a_secret_in_the_page_title_itself(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rec = {"schema_version": 1, "id": "1", "title": "password=realsecret123 setup notes",
+           "space_id": "9", "version": 1, "url": "u", "body_storage": "<p>x</p>"}
+    (raw / "1.json").write_text(json.dumps(rec))
+    run(tmp_path)
+    out = json.loads((tmp_path / "parsed" / "1.json").read_text())
+    assert "realsecret123" not in out["title"]
+    assert "[REDACTED:labelled-secret]" in out["title"]
+    assert out["sections"][0]["heading_path"][0] == out["title"]  # both copies stay consistent
+
+
+def test_run_does_not_log_redacted_when_nothing_found(tmp_path, caplog):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    rec = {"schema_version": 1, "id": "1", "title": "T", "space_id": "9", "version": 1,
+           "url": "u", "body_storage": "<p>nothing secret here</p>"}
+    (raw / "1.json").write_text(json.dumps(rec))
+    import logging
+    caplog.set_level(logging.INFO)
+    run(tmp_path)
+    assert "redacted=" not in caplog.text
