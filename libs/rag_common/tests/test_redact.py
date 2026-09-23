@@ -146,6 +146,110 @@ def test_secret_inside_a_markdown_link_is_redacted():
     assert "oxfgu4ask7ahyzlbxfaketoken" not in clean and found == ["url-credentials"]
 
 
+def test_private_key_body_with_cropped_ocr_garbled_header_is_redacted():
+    # Fully synthetic: the OpenSSH base64 prefix is the fixed constant every OpenSSH key starts
+    # with (the base64 of the literal string "openssh-key-v1"), with the l/1 confusion the pattern
+    # is built to tolerate. Everything after it is invented placeholder base64-shaped filler, not
+    # derived from any real key material.
+    fake_key = (
+        "b3B1bnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn"
+        "\nNhAAAAAWEAAAEAqwertyfakeuiopFAKE+asdfghjklzFAKEfake"
+        "\n+zxcvbnmFAKEqwertyuiop asdfghjklFAKEfake"
+    )
+    text = f"Private Key\n\n[<] Enter directly\n\nKey\n\n{fake_key}\n\nPassphrase\n"
+    clean, found = redact(text)
+    assert clean == "Private Key\n\n[<] Enter directly\n\nKey\n\n[REDACTED:private-key]\n\nPassphrase\n"
+    assert found == ["private-key"]
+
+
+def test_private_key_body_clean_openssh_prefix_leaves_next_paragraph_alone():
+    text = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9u\nabc/def+ghi\n\nnext para"
+    clean, found = redact(text)
+    assert clean == "[REDACTED:private-key]\n\nnext para" and found == ["private-key"]
+
+
+def test_private_key_body_pkcs1_prefix_is_redacted():
+    clean, found = redact("MIIEpQIBAAKCAQEAxD8fakefakefakefake\nmore")
+    assert clean == "[REDACTED:private-key]" and found == ["private-key"]
+
+
+def test_private_key_body_pkcs8_prefix_is_redacted():
+    clean, found = redact("MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYfakefakefake")
+    assert clean == "[REDACTED:private-key]" and found == ["private-key"]
+
+
+def test_full_header_private_key_block_produces_exactly_one_finding_not_two():
+    text = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----"
+    clean, found = redact(text)
+    assert found == ["private-key"]
+
+
+def test_url_credentials_fallback_cropped_before_host_with_ocr_space_is_redacted():
+    # Fully synthetic username/org (no real person or company name) and an invented sequential
+    # placeholder token; preserves the shape under test: an OCR-inserted interior space in the
+    # username part, before the "://...@host" is cropped away.
+    text = "git remote add adobe https://jdoe-fake- example-com:wnfdA1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s"
+    clean, found = redact(text)
+    assert clean == "git remote add adobe https://[REDACTED:url-credentials]"
+    assert found == ["url-credentials"]
+
+
+def test_url_credentials_fallback_with_no_interior_space_leaves_next_line_alone():
+    clean, found = redact("https://user:ab12cd34ef56gh78ij90\nnext")
+    assert clean == "https://[REDACTED:url-credentials]\nnext" and found == ["url-credentials"]
+
+
+def test_url_credentials_fallback_with_empty_username_is_redacted():
+    clean, found = redact("redis://:ab12cd34ef56gh78ij90")
+    assert "ab12cd34ef56gh78ij90" not in clean and found == ["url-credentials"]
+
+
+def test_url_credentials_fallback_is_idempotent():
+    once, _ = redact("https://user:ab12cd34ef56gh78ij90")
+    twice, found_twice = redact(once)
+    assert once == twice and found_twice == []
+
+
+def test_private_key_body_does_not_redact_an_ssh_public_key_under_a_label():
+    text = "Public Key\n\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCfakefakefakefakefakefakefake user@host\n"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_private_key_body_does_not_redact_a_pem_certificate():
+    text = "MIIC+TCCAeGgAwIBAgIUZcIsfakefakefakefakefakefakefakefake"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_private_key_body_does_not_redact_a_pkcs1_public_key():
+    text = "MIIBCgKCAQEAfakefakefakefakefakefakefakefakefakefake"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_url_credentials_fallback_false_positive_guards():
+    for text in [
+        "http://localhost:8080",
+        "https://example.com:8443",
+        "https://example.com:8443/path",
+        "http://localhost:8080?page=12345&sort=ascending",
+        "http://host:8080#section-12345-abcdefg",
+        "http://[2001:db8:85a3::8a2e:370:7334]",
+        "http://[2001:db8:85a3::8a2e:370:7334]:8080/",
+        "jdbc:postgresql://db.internal:5432/app",
+        "ssh://git@bitbucket.example.com:7999/proj/repo.git",
+        "oci://ghcr.io/org/image:v1.2.3-alpine-2024",
+        "file://C:\\Users\\someone\\Documents\\longfolder",
+        "https://host:<your-personal-access-token>",
+        "https://user:${GIT_PASSWORD_FROM_JENKINS}",
+        "https://user:{{ vault_git_token }}",
+        "visit http://example.com today: status2024abcdefghij is fine",
+    ]:
+        clean, found = redact(text)
+        assert clean == text and found == [], text
+
+
 # --- must NOT be redacted (false-positive guards)
 
 def test_a_short_value_after_a_secret_label_is_left_alone():
