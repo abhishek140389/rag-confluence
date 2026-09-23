@@ -43,12 +43,16 @@ def load_jsonl(path: Path, contract: str) -> list[dict]:
     return records
 
 
-def write_atomic(path: Path, text: str) -> None:
+def write_atomic(path: Path, data: str | bytes) -> None:
     """Write via a temp file in the same folder, then swap in. A crash never leaves a half-written file.
-    Creates the folder if needed."""
+    Creates the folder if needed. Text is written in text mode, bytes (e.g. downloaded attachment
+    content) in binary mode, so a bytes write round-trips exactly with no encoding step."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    if isinstance(data, bytes):
+        tmp.write_bytes(data)
+    else:
+        tmp.write_text(data)
     try:
         os.replace(tmp, path)
     except BaseException:

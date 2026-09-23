@@ -20,12 +20,20 @@ META = ("title", "space_id", "version", "url")
 log = logging.getLogger("chunk")
 
 
-def chunk_page(page: dict, splitter: RecursiveCharacterTextSplitter) -> list[dict]:
-    """One parsed page -> chunk records. Sections are split separately so a chunk never
-    crosses a heading. chunk_id = page_id:section_idx:chunk_idx (stable across runs)."""
+def _split_sections(
+    sections: list[dict], id_prefix: str, page: dict, splitter: RecursiveCharacterTextSplitter,
+    heading_prefix: list[str] | None = None,
+) -> list[dict]:
+    """Sections -> chunk records for one page or one attachment. Sections are split separately
+    so a chunk never crosses a heading. chunk_id = id_prefix:section_idx:chunk_idx (stable
+    across runs). heading_prefix (the page title) is prepended for attachment sections so a
+    citation shows which page and file a chunk came from."""
     docs = [
-        Document(page_content=s["markdown"], metadata={"heading_path": s["heading_path"], "section_idx": i})
-        for i, s in enumerate(page["sections"])
+        Document(
+            page_content=s["markdown"],
+            metadata={"heading_path": (heading_prefix or []) + s["heading_path"], "section_idx": i},
+        )
+        for i, s in enumerate(sections)
     ]
     next_idx: dict[int, int] = {}
     chunks = []
@@ -35,7 +43,7 @@ def chunk_page(page: dict, splitter: RecursiveCharacterTextSplitter) -> list[dic
         next_idx[sec] = idx + 1
         chunks.append({
             "schema_version": 1,
-            "chunk_id": f"{page['id']}:{sec}:{idx}",
+            "chunk_id": f"{id_prefix}:{sec}:{idx}",
             "page_id": page["id"],
             **{k: page[k] for k in META},
             "heading_path": d.metadata["heading_path"],
@@ -44,6 +52,39 @@ def chunk_page(page: dict, splitter: RecursiveCharacterTextSplitter) -> list[dic
             "text": d.page_content,
         })
     return chunks
+
+
+def chunk_page(page: dict, splitter: RecursiveCharacterTextSplitter) -> list[dict]:
+    """One parsed page -> chunk records. chunk_id = page_id:section_idx:chunk_idx."""
+    return _split_sections(page["sections"], page["id"], page, splitter)
+
+
+def chunk_attachment(page: dict, attachment: dict, splitter: RecursiveCharacterTextSplitter) -> list[dict]:
+    """One extracted attachment (belonging to `page`) -> chunk records, filed under the parent
+    page's metadata (title/space_id/version/url) since a citation opens the page, not the file.
+    chunk_id = page_id:att_id:section_idx:chunk_idx."""
+    return _split_sections(
+        attachment["sections"], f"{page['id']}:{attachment['id']}", page, splitter,
+        heading_prefix=[page["title"]],
+    )
+
+
+def load_attachments(data_dir: Path) -> dict[str, list[dict]]:
+    """Extracted attachments grouped by page_id, in numeric attachment-id order (att9 before
+    att10). Missing data/extracted means "no attachments" (identical output to before extract
+    existed)."""
+    ext_dir = data_dir / "extracted"
+    by_page: dict[str, list[dict]] = {}
+    if not ext_dir.is_dir():
+        return by_page
+    files = sorted(ext_dir.glob("att[0-9]*.json"), key=lambda f: int(f.stem[len("att"):]))
+    for f in files:
+        att = json.loads(f.read_text())
+        check(att, "extracted_attachment.v2")
+        if att["id"] != f.stem:  # output is named by id; a mismatch would strand stale chunks
+            raise ValueError(f"{f.name} contains attachment id {att['id']}")
+        by_page.setdefault(att["page_id"], []).append(att)
+    return by_page
 
 
 def run(
@@ -55,14 +96,21 @@ def run(
     out_dir.mkdir(parents=True, exist_ok=True)
     splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
+    attachments_by_page = load_attachments(data_dir)
+
     live: set[str] = set()
     sizes: list[int] = []
+    attachment_chunk_count = 0
     for f in sorted(in_dir.glob("[0-9]*.json")):
         page = json.loads(f.read_text())
         check(page, "parsed_page.v1")
         if page["id"] != f.stem:  # output is named by id; a mismatch would strand stale chunks
             raise ValueError(f"{f.name} contains page id {page['id']}")
         chunks = chunk_page(page, splitter)
+        for att in attachments_by_page.pop(page["id"], []):
+            att_chunks = chunk_attachment(page, att, splitter)
+            attachment_chunk_count += len(att_chunks)
+            chunks += att_chunks  # page's own chunks first, then its attachments' chunks
         for c in chunks:
             check(c, "chunk.v1")
             sizes.append(len(c["text"]))
@@ -70,10 +118,15 @@ def run(
         write_atomic(out_dir / name, "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
         live.add(name)
 
+    # Attachments left over belong to a page that has no parsed file (deleted, or on a page
+    # outside sync scope). Skipped rather than crashing the run; counted for the log line.
+    orphan_attachments = sum(len(v) for v in attachments_by_page.values())
+
     removed = prune(out_dir, live, "*.jsonl")
     log.info(
-        "chunk chunks=%d pages=%d removed=%d avg_chars=%d max_chars=%d",
+        "chunk chunks=%d pages=%d removed=%d avg_chars=%d max_chars=%d attachment_chunks=%d orphan_attachments=%d",
         len(sizes), len(live), removed, sum(sizes) // max(len(sizes), 1), max(sizes, default=0),
+        attachment_chunk_count, orphan_attachments,
     )
     return len(sizes), removed
 

@@ -1,4 +1,6 @@
-from rag_common.redact import redact
+import re
+
+from rag_common.redact import patterns_fingerprint, redact, redact_section
 
 # Values below are synthetic fakes, not real secrets, shaped to match each pattern.
 
@@ -144,6 +146,110 @@ def test_secret_inside_a_markdown_link_is_redacted():
     assert "oxfgu4ask7ahyzlbxfaketoken" not in clean and found == ["url-credentials"]
 
 
+def test_private_key_body_with_cropped_ocr_garbled_header_is_redacted():
+    # Fully synthetic: the OpenSSH base64 prefix is the fixed constant every OpenSSH key starts
+    # with (the base64 of the literal string "openssh-key-v1"), with the l/1 confusion the pattern
+    # is built to tolerate. Everything after it is invented placeholder base64-shaped filler, not
+    # derived from any real key material.
+    fake_key = (
+        "b3B1bnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn"
+        "\nNhAAAAAWEAAAEAqwertyfakeuiopFAKE+asdfghjklzFAKEfake"
+        "\n+zxcvbnmFAKEqwertyuiop asdfghjklFAKEfake"
+    )
+    text = f"Private Key\n\n[<] Enter directly\n\nKey\n\n{fake_key}\n\nPassphrase\n"
+    clean, found = redact(text)
+    assert clean == "Private Key\n\n[<] Enter directly\n\nKey\n\n[REDACTED:private-key]\n\nPassphrase\n"
+    assert found == ["private-key"]
+
+
+def test_private_key_body_clean_openssh_prefix_leaves_next_paragraph_alone():
+    text = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9u\nabc/def+ghi\n\nnext para"
+    clean, found = redact(text)
+    assert clean == "[REDACTED:private-key]\n\nnext para" and found == ["private-key"]
+
+
+def test_private_key_body_pkcs1_prefix_is_redacted():
+    clean, found = redact("MIIEpQIBAAKCAQEAxD8fakefakefakefake\nmore")
+    assert clean == "[REDACTED:private-key]" and found == ["private-key"]
+
+
+def test_private_key_body_pkcs8_prefix_is_redacted():
+    clean, found = redact("MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYfakefakefake")
+    assert clean == "[REDACTED:private-key]" and found == ["private-key"]
+
+
+def test_full_header_private_key_block_produces_exactly_one_finding_not_two():
+    text = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----"
+    clean, found = redact(text)
+    assert found == ["private-key"]
+
+
+def test_url_credentials_fallback_cropped_before_host_with_ocr_space_is_redacted():
+    # Fully synthetic username/org (no real person or company name) and an invented sequential
+    # placeholder token; preserves the shape under test: an OCR-inserted interior space in the
+    # username part, before the "://...@host" is cropped away.
+    text = "git remote add adobe https://jdoe-fake- example-com:wnfdA1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s"
+    clean, found = redact(text)
+    assert clean == "git remote add adobe https://[REDACTED:url-credentials]"
+    assert found == ["url-credentials"]
+
+
+def test_url_credentials_fallback_with_no_interior_space_leaves_next_line_alone():
+    clean, found = redact("https://user:ab12cd34ef56gh78ij90\nnext")
+    assert clean == "https://[REDACTED:url-credentials]\nnext" and found == ["url-credentials"]
+
+
+def test_url_credentials_fallback_with_empty_username_is_redacted():
+    clean, found = redact("redis://:ab12cd34ef56gh78ij90")
+    assert "ab12cd34ef56gh78ij90" not in clean and found == ["url-credentials"]
+
+
+def test_url_credentials_fallback_is_idempotent():
+    once, _ = redact("https://user:ab12cd34ef56gh78ij90")
+    twice, found_twice = redact(once)
+    assert once == twice and found_twice == []
+
+
+def test_private_key_body_does_not_redact_an_ssh_public_key_under_a_label():
+    text = "Public Key\n\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCfakefakefakefakefakefakefake user@host\n"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_private_key_body_does_not_redact_a_pem_certificate():
+    text = "MIIC+TCCAeGgAwIBAgIUZcIsfakefakefakefakefakefakefakefake"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_private_key_body_does_not_redact_a_pkcs1_public_key():
+    text = "MIIBCgKCAQEAfakefakefakefakefakefakefakefakefakefake"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
+def test_url_credentials_fallback_false_positive_guards():
+    for text in [
+        "http://localhost:8080",
+        "https://example.com:8443",
+        "https://example.com:8443/path",
+        "http://localhost:8080?page=12345&sort=ascending",
+        "http://host:8080#section-12345-abcdefg",
+        "http://[2001:db8:85a3::8a2e:370:7334]",
+        "http://[2001:db8:85a3::8a2e:370:7334]:8080/",
+        "jdbc:postgresql://db.internal:5432/app",
+        "ssh://git@bitbucket.example.com:7999/proj/repo.git",
+        "oci://ghcr.io/org/image:v1.2.3-alpine-2024",
+        "file://C:\\Users\\someone\\Documents\\longfolder",
+        "https://host:<your-personal-access-token>",
+        "https://user:${GIT_PASSWORD_FROM_JENKINS}",
+        "https://user:{{ vault_git_token }}",
+        "visit http://example.com today: status2024abcdefghij is fine",
+    ]:
+        clean, found = redact(text)
+        assert clean == text and found == [], text
+
+
 # --- must NOT be redacted (false-positive guards)
 
 def test_a_short_value_after_a_secret_label_is_left_alone():
@@ -184,3 +290,47 @@ def test_page_ids_and_ordinary_confluence_urls_are_left_alone():
     text = "See https://abhishek1403.atlassian.net/wiki/spaces/WS1/pages/2424861/Jenkins+Pipeline"
     clean, found = redact(text)
     assert clean == text and found == []
+
+
+# --- redact_section: the single implementation shared by parse and (later) extract
+
+
+def test_redact_section_redacts_markdown_and_every_heading_in_order():
+    section = {"heading_path": ["T", "password=hunter2hunter2"], "markdown": "token=abcdefgh12345678"}
+    clean, found = redact_section(section)
+    assert clean["markdown"] == "token=[REDACTED:labelled-secret]"
+    assert clean["heading_path"] == ["T", "password=[REDACTED:labelled-secret]"]
+    assert found == ["labelled-secret", "labelled-secret"]  # markdown findings before heading findings
+
+
+def test_redact_section_does_not_mutate_its_input():
+    section = {"heading_path": ["T", "password=hunter2hunter2"], "markdown": "token=abcdefgh12345678"}
+    original = {"heading_path": list(section["heading_path"]), "markdown": section["markdown"]}
+    redact_section(section)
+    assert section == original
+
+
+def test_redact_section_with_no_secrets_is_left_alone():
+    section = {"heading_path": ["T", "Setup"], "markdown": "nothing secret here"}
+    clean, found = redact_section(section)
+    assert clean == section and found == []
+
+
+# --- patterns_fingerprint: detects any change to the redaction rules
+
+
+def test_patterns_fingerprint_is_64_hex_and_stable_across_calls():
+    fp1 = patterns_fingerprint()
+    fp2 = patterns_fingerprint()
+    assert fp1 == fp2
+    assert len(fp1) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", fp1)
+
+
+def test_patterns_fingerprint_changes_when_a_pattern_is_dropped(monkeypatch):
+    import rag_common.redact as redact_module
+
+    before = patterns_fingerprint()
+    monkeypatch.setattr(redact_module, "_PATTERNS", redact_module._PATTERNS[:-1])
+    after = patterns_fingerprint()
+    assert before != after

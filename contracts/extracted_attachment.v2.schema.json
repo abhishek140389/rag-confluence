@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "extracted_attachment",
+  "description": "extract -> chunk. Attachment text split into heading-scoped markdown sections, same shape as parsed_page.v1 sections so chunk treats page and attachment sections identically. heading_path[0] is the redacted filename. sections may be empty (e.g. an image with no text). truncated is true when the combined extracted text across all sections exceeded the 1,000,000-character cap and was cut off, false otherwise. version=2",
+  "type": "object",
+  "required": ["schema_version", "id", "page_id", "title", "media_type", "version", "source_sha256", "fingerprint", "sections", "truncated"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 2},
+    "id": {"type": "string", "pattern": "^att[0-9]+$"},
+    "page_id": {"type": "string", "pattern": "^[0-9]+$"},
+    "title": {"type": "string", "minLength": 1},
+    "media_type": {"type": "string", "minLength": 1},
+    "version": {"type": "integer", "minimum": 1},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "truncated": {"type": "boolean"},
+    "sections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["heading_path", "markdown"],
+        "additionalProperties": false,
+        "properties": {
+          "heading_path": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+          "markdown": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

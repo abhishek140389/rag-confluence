@@ -25,6 +25,19 @@ def read_chunks(data_dir, pid="1"):
     return [json.loads(line) for line in (data_dir / "chunks" / f"{pid}.jsonl").read_text().splitlines()]
 
 
+def write_attachment(data_dir, att_id="att2", page_id="1", sections=None, source_sha256=None, truncated=False):
+    ext = data_dir / "extracted"
+    ext.mkdir(exist_ok=True)
+    att = {
+        "schema_version": 2, "id": att_id, "page_id": page_id, "title": "notes.pdf",
+        "media_type": "application/pdf", "version": 1,
+        "source_sha256": source_sha256 or "a" * 64, "fingerprint": "b" * 64, "truncated": truncated,
+        "sections": sections if sections is not None else [{"heading_path": ["notes.pdf"], "markdown": "attachment text"}],
+    }
+    (ext / f"{att_id}.json").write_text(json.dumps(att))
+    return att
+
+
 def test_short_section_is_one_chunk_and_long_section_splits(tmp_path):
     write_page(tmp_path)
     run(tmp_path, chunk_size=300, chunk_overlap=50)
@@ -121,3 +134,99 @@ def test_run_leaves_only_final_files(tmp_path):
     write_page(tmp_path)
     run(tmp_path)
     assert [p.name for p in (tmp_path / "chunks").iterdir()] == ["1.jsonl"]
+
+
+def test_no_extracted_folder_is_identical_to_no_attachments(tmp_path):
+    write_page(tmp_path)
+    run(tmp_path, chunk_size=300, chunk_overlap=50)
+    before = (tmp_path / "chunks" / "1.jsonl").read_text()
+    (tmp_path / "extracted").mkdir()  # empty folder, no attachment files: also identical
+    run(tmp_path, chunk_size=300, chunk_overlap=50)
+    assert (tmp_path / "chunks" / "1.jsonl").read_text() == before
+
+
+def test_page_with_attachments_gets_page_chunks_then_attachment_chunks(tmp_path):
+    write_page(tmp_path, sections=[{"heading_path": ["T", "Short"], "markdown": "tiny section"}])
+    write_attachment(tmp_path, "att2", "1")
+    write_attachment(tmp_path, "att10", "1", sections=[{"heading_path": ["notes2.pdf"], "markdown": "more text"}])
+    run(tmp_path, chunk_size=300, chunk_overlap=50)
+    chunks = read_chunks(tmp_path)
+    ids = [c["chunk_id"] for c in chunks]
+    assert ids == ["1:0:0", "1:att2:0:0", "1:att10:0:0"]  # page first, then numeric attachment order
+    att2 = chunks[1]
+    assert att2["heading_path"] == ["T", "notes.pdf"]
+    assert att2["page_id"] == "1" and att2["title"] == "T" and att2["url"] == "http://x/1"
+
+
+def test_attachment_chunk_uses_parent_title_and_url_not_its_own_filename(tmp_path):
+    write_page(tmp_path)
+    write_attachment(tmp_path, "att2", "1")
+    run(tmp_path)
+    att_chunk = [c for c in read_chunks(tmp_path) if c["chunk_id"].startswith("1:att2:")][0]
+    assert att_chunk["title"] == "T"  # parent page title, not "notes.pdf"
+    assert att_chunk["url"] == "http://x/1"
+
+
+def test_orphan_attachment_is_skipped_and_counted(tmp_path, caplog):
+    write_page(tmp_path, "1")
+    write_attachment(tmp_path, "att5", "999")  # no parsed page 999
+    with caplog.at_level("INFO"):
+        run(tmp_path)
+    assert not (tmp_path / "chunks" / "999.jsonl").exists()
+    assert all("att5" not in c["chunk_id"] for c in read_chunks(tmp_path, "1"))
+    assert "orphan_attachments=1" in caplog.text
+
+
+def test_multiple_attachments_merge_into_one_output_file(tmp_path):
+    write_page(tmp_path)
+    write_attachment(tmp_path, "att2", "1")
+    write_attachment(tmp_path, "att3", "1")
+    run(tmp_path)
+    ids = [c["chunk_id"] for c in read_chunks(tmp_path)]
+    assert any(i.startswith("1:att2:") for i in ids)
+    assert any(i.startswith("1:att3:") for i in ids)
+
+
+def test_deleting_page_removes_its_attachment_chunks_too(tmp_path):
+    write_page(tmp_path, "1")
+    write_page(tmp_path, "2")
+    write_attachment(tmp_path, "att2", "1")
+    run(tmp_path)
+    assert (tmp_path / "chunks" / "1.jsonl").exists()
+    (tmp_path / "parsed" / "1.json").unlink()
+    run(tmp_path)
+    assert not (tmp_path / "chunks" / "1.jsonl").exists()
+
+
+def test_attachment_with_empty_sections_produces_no_chunks(tmp_path):
+    write_page(tmp_path)
+    write_attachment(tmp_path, "att2", "1", sections=[])
+    run(tmp_path)
+    ids = [c["chunk_id"] for c in read_chunks(tmp_path)]
+    assert all(":att2:" not in i for i in ids)
+
+
+def test_invalid_extracted_attachment_raises(tmp_path):
+    write_page(tmp_path)
+    ext = tmp_path / "extracted"
+    ext.mkdir()
+    (ext / "att2.json").write_text(json.dumps({"schema_version": 1, "id": "att2"}))  # missing required fields
+    with pytest.raises(ValidationError):
+        run(tmp_path)
+
+
+def test_v1_shaped_attachment_missing_truncated_is_rejected(tmp_path):
+    """Proves the v1->v2 bump is enforced, not cosmetic: a record with every v1 field but no
+    `truncated` (i.e. still literally v1-shaped) fails validation against extracted_attachment.v2."""
+    write_page(tmp_path)
+    ext = tmp_path / "extracted"
+    ext.mkdir()
+    v1_shaped = {
+        "schema_version": 1, "id": "att2", "page_id": "1", "title": "notes.pdf",
+        "media_type": "application/pdf", "version": 1,
+        "source_sha256": "a" * 64, "fingerprint": "b" * 64,
+        "sections": [{"heading_path": ["notes.pdf"], "markdown": "attachment text"}],
+    }
+    (ext / "att2.json").write_text(json.dumps(v1_shaped))
+    with pytest.raises(ValidationError):
+        run(tmp_path)

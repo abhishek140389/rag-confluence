@@ -7,20 +7,42 @@ Confluence. See plan.md "Next up" section A and github issue #5.
 
 Known gaps, not covered (checked and left out of scope, not silently missed): Google API keys,
 Stripe/npm/PyPI/GitLab tokens, a bare opaque Bearer token with no JWT shape, a database URL with
-no http(s) scheme. Adding one of these is a one-line pattern if it turns up in real pages.
+no http(s) scheme, a private-key body whose first line was cropped away or OCR-garbled beyond
+l/1/I confusion (no header and no known prefix left to anchor on), and a cropped credentialed URL
+whose token contains "/", is under 16 chars, has no digit, or is itself wrapped onto the next
+line. Adding one of these is a one-line pattern if it turns up in real pages.
 
 Known residual limit: private-key redaction is bounded and fast for realistic pages (checked at
 100KB with 100 stray BEGIN markers and no END, well within a real page). An adversarial page with
 many thousands of BEGIN lines and no END is still slow, since Python's backtracking engine retries
 the bounded scan at every occurrence. A real wiki page will not have that shape; not fixed further.
+Separately, the existing url-credentials pattern also has a checked-and-left-out-of-scope slowdown
+on an adversarial page that is one long whitespace-free run of "://" with no closing "@" (measured:
+20000 repeats/~60KB takes ~13s, 50000 repeats takes ~85s); the new prefix-anchored fallback pattern
+added alongside it is fast on the same input (0.002s), and no real page has this shape, so the
+existing pattern is not fixed further.
 
 Patterns run in a fixed list, each rewriting the string in place before the next pattern sees it.
 Two patterns (url-credentials, labelled-secret) match on structure or a preceding label rather
 than a fixed prefix, so they could in principle re-match an earlier pattern's own [REDACTED:...]
 output (on a second call, or a later pattern in this same call seeing an earlier pattern's already-
 redacted text). Both carry a negative lookahead so they refuse to start, or extend, into a
-[REDACTED: marker. The other patterns match a fixed literal prefix (AKIA, xox, gh?_, sq?_, eyJ)
-that a marker string can never contain, so they need no such guard."""
+[REDACTED: marker. The new url-credentials fallback (the cropped-before-@host case) is likewise
+structural, not a fixed literal, so it carries the same guard and is grouped with these two. The
+other patterns match a fixed literal prefix (AKIA, xox, gh?_, sq?_, eyJ) that a marker string can
+never contain, so they need no such guard against re-matching their own output. The new
+prefix-anchored private-key pattern (the cropped-header case) is also a fixed-literal-prefix
+pattern (b3B.bnNzaC.rZXktdjE / M..IBAAK / M..IBADANBgkqhkiG9w0BAQEFAAS can never appear inside a
+[REDACTED: marker), so it needs no guard on where it *starts* either. But its body capture (up to
+8000 characters of any character, unbounded in content) has no negative lookahead against extending
+*through* a marker already produced earlier in this same call, so a paragraph containing a key body followed
+by another pattern's already-redacted [REDACTED:...] text would swallow that marker into the key's
+redacted span. This is deliberate, not fixed: it is the same trade-off as the body capture eating
+ordinary prose in the same paragraph (over-redaction of already-safe text is harmless, since the
+error goes toward hiding more, not less).
+"""
+import hashlib
+import json
 import re
 
 MARKER_GUARD = r"(?!\[REDACTED:)"  # never start (or extend) a match into an existing marker
@@ -31,10 +53,28 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     ("url-credentials", re.compile(
         rf"(?<=://){MARKER_GUARD}[^\s/@:]*:(?:{MARKER_GUARD}\S)*?(?=@[^\s@/]+(?:[/:?#\s]|$))"
     )),
+    # Fallback for a URL cropped before its @host (OCR/screenshot wrap). Needs a 16+ char value with
+    # both a letter and a digit, running to whitespace/closing punctuation/end, with no "/" "?" "#" "@".
+    # Those rules exclude host:port (digits, or followed by a path/query) and placeholders like
+    # ${GIT_TOKEN} or <token>. One interior space in the user part is allowed because OCR inserts one.
+    ("url-credentials", re.compile(
+        rf"(?<=://){MARKER_GUARD}[^\s/@:\[\]]*(?:[ \t][^\s/@:\[\]]+)?:{MARKER_GUARD}"
+        r"(?=[\w.~%+=-]*[A-Za-z])(?=[\w.~%+=-]*\d)[\w.~%+=-]{16,}"
+        r"(?=[\s)\]}>\"'`,;|]|$)"
+    )),
     # Bounded body (not .*?/DOTALL with no limit) so a page with many BEGIN lines and no matching
     # END cannot force a quadratic scan; a truncated key (no END at all) is still redacted to \Z.
     ("private-key", re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,20000}?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\Z)"
+    )),
+    # A key body whose BEGIN line was cropped out of a screenshot: anchor on the fixed base64 prefix
+    # that every key of that format starts with (l/1/I/| tolerated: OCR confuses them), then take the
+    # rest of the paragraph (up to a blank line), bounded like private-key.
+    ("private-key", re.compile(
+        r"(?:b3B[lI1|]bnNzaC[lI1|]rZXktdjE"                 # OpenSSH ("openssh-key-v1")
+        r"|M[I1l]{2}[A-Za-z0-9+/]{3}IBAAK"                  # PKCS#1 RSA
+        r"|M[I1l]{2}[A-Za-z0-9+/]{3}IBADANBgkqhkiG9w0BAQEFAAS)"  # PKCS#8 RSA
+        r"(?:(?!\n[ \t\r]*\n)[\s\S]){0,8000}"
     )),
     ("sonarqube-token", re.compile(r"\bsq[apu]_[0-9a-f]{20,}\b")),
     ("github-token", re.compile(r"\bgh[oprsu]_[A-Za-z0-9]{30,}\b")),
@@ -72,3 +112,24 @@ def redact(text: str) -> tuple[str, list[str]]:
     for kind, pattern in _PATTERNS:
         text = clean(kind, pattern, text)
     return text, found
+
+
+def redact_section(section: dict) -> tuple[dict, list[str]]:
+    """Redact both the text and the heading path (a heading could itself carry a secret).
+    Shared by parse (page sections) and extract (attachment sections): one implementation,
+    used wherever a {heading_path, markdown} section is produced."""
+    markdown, found_md = redact(section["markdown"])
+    heading_path, found_hp = [], []
+    for h in section["heading_path"]:
+        clean, f = redact(h)
+        heading_path.append(clean)
+        found_hp += f
+    return {"heading_path": heading_path, "markdown": markdown}, found_md + found_hp
+
+
+def patterns_fingerprint() -> str:
+    """Stable hash of the current _PATTERNS table (kind, pattern text, flags). Changes whenever a
+    pattern is added, removed or edited, so a cache keyed on this fingerprint is invalidated the
+    moment redaction rules change (see extract's cache in decision 12 of the attachment brief)."""
+    table = [(kind, pattern.pattern, pattern.flags) for kind, pattern in _PATTERNS]
+    return hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()

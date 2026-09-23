@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "raw_attachment",
+  "description": "ingest -> extract. One current Confluence attachment on a known, synced page. Bytes live in the sibling <id>.bin, named from id, never stored as a path. version=1",
+  "type": "object",
+  "required": ["schema_version", "id", "page_id", "title", "media_type", "version", "size", "sha256"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "pattern": "^att[0-9]+$"},
+    "page_id": {"type": "string", "pattern": "^[0-9]+$"},
+    "title": {"type": "string", "minLength": 1},
+    "media_type": {
+      "type": "string",
+      "enum": [
+        "application/pdf",
+        "text/plain",
+        "text/markdown",
+        "text/csv",
+        "image/png",
+        "image/jpeg",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+      ]
+    },
+    "version": {"type": "integer", "minimum": 1},
+    "size": {"type": "integer", "minimum": 0},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}
