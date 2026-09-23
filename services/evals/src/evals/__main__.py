@@ -13,9 +13,23 @@ import sys
 from pathlib import Path
 
 from rag_common import load_jsonl, write_atomic
+from rag_common.tracing import flush, safe_kv, traced
 
 K = 5
 MIN_RECALL = 0.85  # plan.md target for retrieval, before the LLM is added
+
+
+def _score_inputs(inputs: dict) -> dict:
+    return safe_kv(k=inputs.get("k", K))
+
+
+def _score_outputs(outputs: dict | None) -> dict:
+    """Numbers and miss ids only, never the miss question text: this run is a summary that keeps
+    scores over time, not a place to send the private golden set."""
+    if outputs is None:  # the traced call raised: langsmith calls process_outputs with None
+        return {}
+    return safe_kv(questions=outputs["questions"], recall_at_k=round(outputs["recall_at_k"], 4),
+                   mrr=round(outputs["mrr"], 4), miss_ids=[m["id"] for m in outputs["misses"]])
 
 
 def rank_pages(ranked: list[dict]) -> list[str]:
@@ -23,6 +37,7 @@ def rank_pages(ranked: list[dict]) -> list[str]:
     return list(dict.fromkeys(item["page_id"] for item in ranked))
 
 
+@traced(name="evals.score", run_type="chain", process_inputs=_score_inputs, process_outputs=_score_outputs)
 def score(golden: list[dict], results: list[dict], k: int = K) -> dict:
     by_question: dict[str, dict] = {}
     for res in results:
@@ -98,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as e:  # missing file, bad line, questions and results that do not match
         print(f"error: {e}", file=sys.stderr)
         return 2
+    finally:
+        flush()  # a CLI process exits right after this; the SDK sends in a background thread
 
     passed = m["recall_at_k"] >= a.min_recall
     report = {**m, "recall_at_k": round(m["recall_at_k"], 4), "mrr": round(m["mrr"], 4),

@@ -209,3 +209,110 @@ def test_a_reranker_returning_the_wrong_number_of_scores_is_an_error_not_silent_
     b, _ = backends(vector=["1:0:0", "2:0:0", "3:0:0"], rerank=lambda docs: [1.0])
     with pytest.raises(ValueError, match="scores"):
         retrieve("q", b, "hybrid+rerank")
+
+
+# --- tracing payload processors: what would actually be sent to LangSmith. Each is a plain
+# function tested directly, independent of whether tracing is on (traced() is a no-op when off,
+# tested in rag_common; these tests cover the redaction logic that runs when it is on).
+
+from retrieve.__main__ import (_rerank_inputs, _rerank_outputs, _search_inputs, _search_outputs,
+                                _vector_or_keyword_inputs, _vector_or_keyword_outputs)
+
+
+def test_search_inputs_never_include_the_backends_object_and_question_is_gated_by_payload(monkeypatch):
+    monkeypatch.delenv("LANGSMITH_PAYLOAD", raising=False)
+    b, _ = backends()
+    got = _search_inputs({"question": "how do I reset my password", "backends": b, "mode": "hybrid",
+                          "fetch": 30, "top": 20})
+    assert got == {"mode": "hybrid", "fetch": 30, "top": 20}  # default "ids" policy: no question text
+    assert "backends" not in got
+
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "questions")
+    got = _search_inputs({"question": "how do I reset my password", "backends": b, "mode": "hybrid",
+                          "fetch": 30, "top": 20})
+    assert got["question"] == "how do I reset my password"
+
+
+def test_search_outputs_are_ids_and_scores_never_chunk_text():
+    hits = [(doc("1:0:0", text="the actual secret chunk text"), 0.9), (doc("2:0:0"), 0.5)]
+    got = _search_outputs(hits)
+    assert got == {"chunk_ids": ["1:0:0", "2:0:0"], "scores": [0.9, 0.5]}
+    assert "the actual secret chunk text" not in str(got)
+
+
+def test_vector_or_keyword_inputs_and_outputs_never_include_chunk_text():
+    got = _vector_or_keyword_inputs({"question": "some question", "k": 30})
+    assert got == {"k": 30}  # default policy: no question text
+    docs = [doc("1:0:0", text="chunk body text here")]
+    got = _vector_or_keyword_outputs(docs)
+    assert got == {"count": 1, "chunk_ids": ["1:0:0"]}
+    assert "chunk body text here" not in str(got)
+
+
+def test_rerank_inputs_and_outputs_never_include_chunk_text():
+    docs = [doc("1:0:0", text="body one"), doc("2:0:0", text="body two")]
+    got = _rerank_inputs({"question": "q", "docs": docs})
+    assert got == {"candidate_count": 2}
+    got = _rerank_outputs([0.91234, 0.5])
+    assert got == {"scores": [0.9123, 0.5]}
+
+
+def test_search_outputs_include_chunk_text_only_at_the_full_payload_level(monkeypatch):
+    hits = [(doc("1:0:0", text="the actual chunk text"), 0.9)]
+    monkeypatch.delenv("LANGSMITH_PAYLOAD", raising=False)
+    assert "chunk_text" not in _search_outputs(hits)
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "questions")
+    assert "chunk_text" not in _search_outputs(hits)
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "full")
+    got = _search_outputs(hits)
+    assert got["chunk_text"] == ["the actual chunk text"]
+
+
+def test_vector_or_keyword_outputs_include_chunk_text_only_at_the_full_payload_level(monkeypatch):
+    docs = [doc("1:0:0", text="chunk body text here")]
+    monkeypatch.delenv("LANGSMITH_PAYLOAD", raising=False)
+    assert "chunk_text" not in _vector_or_keyword_outputs(docs)
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "full")
+    got = _vector_or_keyword_outputs(docs)
+    assert got["chunk_text"] == ["chunk body text here"]
+
+
+# --- process_outputs must fail closed (return {}), not crash, when the traced call itself raised:
+# langsmith calls the output processor with outputs=None on an error path.
+
+def test_search_outputs_returns_empty_dict_for_none():
+    assert _search_outputs(None) == {}
+
+
+def test_vector_or_keyword_outputs_returns_empty_dict_for_none():
+    assert _vector_or_keyword_outputs(None) == {}
+
+
+def test_rerank_outputs_returns_empty_dict_for_none():
+    assert _rerank_outputs(None) == {}
+
+
+# --- import-time tracing (finding 1): conftest.py must clear LANGSMITH_TRACING before this test
+# module (and the retrieve.__main__ it imports) is collected, so @traced(...) never wraps with a
+# real, network-capable langsmith.traceable. traceable marks its wrapper with
+# __langsmith_traceable__; its absence proves search() and rrf() are still the plain functions.
+
+def test_traced_functions_are_genuinely_undecorated_when_tracing_is_off_at_import_time():
+    from retrieve.__main__ import search
+
+    assert not hasattr(search, "__langsmith_traceable__")
+    assert not hasattr(rrf, "__langsmith_traceable__")
+
+
+# --- finding 3: a SQL error must never leak the question's words, even through the exception text
+
+def test_keyword_search_sql_errors_never_expose_the_question_words_in_the_engine():
+    from retrieve.__main__ import build_backends
+
+    b = build_backends("sqlite:///:memory:", "keyword")  # sqlite lacks to_tsquery/@@: guaranteed error
+    with pytest.raises(Exception) as exc_info:
+        b.keyword("reset | password | secret", 20)
+    assert "reset" not in str(exc_info.value)
+    assert "password" not in str(exc_info.value)
+    assert "secret" not in str(exc_info.value)
+
