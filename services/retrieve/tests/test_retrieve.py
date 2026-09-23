@@ -209,3 +209,49 @@ def test_a_reranker_returning_the_wrong_number_of_scores_is_an_error_not_silent_
     b, _ = backends(vector=["1:0:0", "2:0:0", "3:0:0"], rerank=lambda docs: [1.0])
     with pytest.raises(ValueError, match="scores"):
         retrieve("q", b, "hybrid+rerank")
+
+
+# --- tracing payload processors: what would actually be sent to LangSmith. Each is a plain
+# function tested directly, independent of whether tracing is on (traced() is a no-op when off,
+# tested in rag_common; these tests cover the redaction logic that runs when it is on).
+
+from retrieve.__main__ import (_rerank_inputs, _rerank_outputs, _search_inputs, _search_outputs,
+                                _vector_or_keyword_inputs, _vector_or_keyword_outputs)
+
+
+def test_search_inputs_never_include_the_backends_object_and_question_is_gated_by_payload(monkeypatch):
+    monkeypatch.delenv("LANGSMITH_PAYLOAD", raising=False)
+    b, _ = backends()
+    got = _search_inputs({"question": "how do I reset my password", "backends": b, "mode": "hybrid",
+                          "fetch": 30, "top": 20})
+    assert got == {"mode": "hybrid", "fetch": 30, "top": 20}  # default "ids" policy: no question text
+    assert "backends" not in got
+
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "questions")
+    got = _search_inputs({"question": "how do I reset my password", "backends": b, "mode": "hybrid",
+                          "fetch": 30, "top": 20})
+    assert got["question"] == "how do I reset my password"
+
+
+def test_search_outputs_are_ids_and_scores_never_chunk_text():
+    hits = [(doc("1:0:0", text="the actual secret chunk text"), 0.9), (doc("2:0:0"), 0.5)]
+    got = _search_outputs(hits)
+    assert got == {"chunk_ids": ["1:0:0", "2:0:0"], "scores": [0.9, 0.5]}
+    assert "the actual secret chunk text" not in str(got)
+
+
+def test_vector_or_keyword_inputs_and_outputs_never_include_chunk_text():
+    got = _vector_or_keyword_inputs({"question": "some question", "k": 30})
+    assert got == {"k": 30}  # default policy: no question text
+    docs = [doc("1:0:0", text="chunk body text here")]
+    got = _vector_or_keyword_outputs(docs)
+    assert got == {"count": 1, "chunk_ids": ["1:0:0"]}
+    assert "chunk body text here" not in str(got)
+
+
+def test_rerank_inputs_and_outputs_never_include_chunk_text():
+    docs = [doc("1:0:0", text="body one"), doc("2:0:0", text="body two")]
+    got = _rerank_inputs({"question": "q", "docs": docs})
+    assert got == {"candidate_count": 2}
+    got = _rerank_outputs([0.91234, 0.5])
+    assert got == {"scores": [0.9123, 0.5]}

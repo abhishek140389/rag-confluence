@@ -21,6 +21,7 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 from rag_common import ValidationError, check, load_jsonl, write_atomic
+from rag_common.tracing import flush, safe_kv, traced, with_text
 from rag_store import DEFAULT_DSN
 
 MODES = ("vector", "keyword", "hybrid", "hybrid+rerank")
@@ -49,9 +50,15 @@ def keyword_query(question: str) -> str:
     return " | ".join(dict.fromkeys(words))
 
 
+@traced(
+    name="retrieve.rrf", run_type="chain",
+    process_inputs=lambda i: safe_kv(list_sizes=[len(r) for r in i["rankings"]], k=i.get("k", RRF_K)),
+    process_outputs=lambda o: safe_kv(fused_chunk_ids=[i for i, _ in o]),
+)
 def rrf(rankings: list[list[str]], k: int = RRF_K) -> list[tuple[str, float]]:
     """Reciprocal rank fusion: score(item) = sum over the lists of 1 / (k + rank), rank from 1.
-    Best first. Ties keep first-appearance order (the sort is stable)."""
+    Best first. Ties keep first-appearance order (the sort is stable). Chunk ids are plain
+    identifiers, not free text, so they are safe to trace even under the default "ids" policy."""
     scores: dict[str, float] = {}
     for ranking in rankings:
         for rank, item in enumerate(ranking, 1):
@@ -59,6 +66,37 @@ def rrf(rankings: list[list[str]], k: int = RRF_K) -> list[tuple[str, float]]:
     return sorted(scores.items(), key=lambda kv: -kv[1])
 
 
+# Tracing payload processors (see rag_common.tracing): named functions, not inline lambdas, so
+# the actual redaction logic has its own tests independent of whether tracing is on. Each strips
+# the input/output down to what LANGSMITH_PAYLOAD allows before it is ever handed to langsmith;
+# `backends` (closures, a live store connection) and chunk_id-to-Document is dropped, never sent.
+
+def _search_inputs(inputs: dict) -> dict:
+    return {**safe_kv(mode=inputs["mode"], fetch=inputs.get("fetch", FETCH), top=inputs.get("top", TOP)),
+            **with_text("questions", question=inputs["question"])}
+
+
+def _search_outputs(outputs: list[tuple[Document, float]]) -> dict:
+    return safe_kv(chunk_ids=[d.metadata["chunk_id"] for d, _ in outputs], scores=[s for _, s in outputs])
+
+
+def _vector_or_keyword_inputs(inputs: dict) -> dict:
+    return {**safe_kv(k=inputs["k"]), **with_text("questions", question=inputs["question"])}
+
+
+def _vector_or_keyword_outputs(outputs: list[Document]) -> dict:
+    return safe_kv(count=len(outputs), chunk_ids=[d.metadata["chunk_id"] for d in outputs])
+
+
+def _rerank_inputs(inputs: dict) -> dict:
+    return {**safe_kv(candidate_count=len(inputs["docs"])), **with_text("questions", question=inputs["question"])}
+
+
+def _rerank_outputs(outputs: list[float]) -> dict:
+    return safe_kv(scores=[round(s, 4) for s in outputs])
+
+
+@traced(name="retrieve.search", run_type="chain", process_inputs=_search_inputs, process_outputs=_search_outputs)
 def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP):
     """-> [(Document, score)] best first, at most `top`."""
     if mode not in MODES:
@@ -126,9 +164,13 @@ def build_backends(dsn: str, mode: str, *, prefix: bool = False) -> Backends:
         f'ORDER BY ts_rank_cd("{TSV_COLUMN}", to_tsquery(\'english\', :q), 1) DESC LIMIT :k'
     )
 
+    @traced(name="retrieve.vector", run_type="retriever",
+            process_inputs=_vector_or_keyword_inputs, process_outputs=_vector_or_keyword_outputs)
     def vector(question: str, k: int) -> list[Document]:
         return store.similarity_search((QUERY_PREFIX if prefix else "") + question, k=k)
 
+    @traced(name="retrieve.keyword", run_type="retriever",
+            process_inputs=_vector_or_keyword_inputs, process_outputs=_vector_or_keyword_outputs)
     def keyword(question: str, k: int) -> list[Document]:
         tsquery = keyword_query(question)
         if not tsquery:
@@ -144,6 +186,8 @@ def build_backends(dsn: str, mode: str, *, prefix: bool = False) -> Backends:
 
         model = CrossEncoder(RERANK_MODEL, max_length=512)
 
+        @traced(name="retrieve.rerank", run_type="chain",
+                process_inputs=_rerank_inputs, process_outputs=_rerank_outputs)
         def rerank(question: str, docs: list[Document]) -> list[float]:
             return [float(s) for s in model.predict([(question, d.page_content) for d in docs])]
 
@@ -176,6 +220,8 @@ def main(argv: list[str] | None = None, make_backends: Callable[..., Backends] =
     except (OSError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    finally:
+        flush()  # a CLI process exits right after this; the SDK sends in a background thread
     return 0
 
 

@@ -143,3 +143,22 @@ def test_a_chunk_file_with_only_blank_lines_counts_as_a_page_without_chunks(tmp_
     (tmp_path / "2.jsonl").write_text("\n   \n\n")  # non-zero size, no chunks
     found = "\n".join(problems([g("q1", ["2"])], tmp_path))
     assert "no chunks" in found and "2" in found
+
+
+# --- tracing payload processors: what would actually be sent to LangSmith
+
+from evals.__main__ import K, _score_inputs, _score_outputs
+
+
+def test_score_inputs_are_settings_only():
+    assert _score_inputs({"k": 5}) == {"k": 5}
+    assert _score_inputs({}) == {"k": K}  # default when not passed
+
+
+def test_score_outputs_are_numbers_and_miss_ids_never_question_text():
+    outputs = {"k": 5, "questions": 41, "recall_at_k": 0.97561, "mrr": 0.98214,
+               "misses": [{"id": "hard-code-host-credentials", "question": "secret question text",
+                          "expected": ["2424861"], "got": ["2818076"]}]}
+    got = _score_outputs(outputs)
+    assert got == {"questions": 41, "recall_at_k": 0.9756, "mrr": 0.9821, "miss_ids": ["hard-code-host-credentials"]}
+    assert "secret question text" not in str(got)
