@@ -23,9 +23,11 @@ def _score_inputs(inputs: dict) -> dict:
     return safe_kv(k=inputs.get("k", K))
 
 
-def _score_outputs(outputs: dict) -> dict:
+def _score_outputs(outputs: dict | None) -> dict:
     """Numbers and miss ids only, never the miss question text: this run is a summary that keeps
     scores over time, not a place to send the private golden set."""
+    if outputs is None:  # the traced call raised: langsmith calls process_outputs with None
+        return {}
     return safe_kv(questions=outputs["questions"], recall_at_k=round(outputs["recall_at_k"], 4),
                    mrr=round(outputs["mrr"], 4), miss_ids=[m["id"] for m in outputs["misses"]])
 

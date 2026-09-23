@@ -162,3 +162,18 @@ def test_score_outputs_are_numbers_and_miss_ids_never_question_text():
     got = _score_outputs(outputs)
     assert got == {"questions": 41, "recall_at_k": 0.9756, "mrr": 0.9821, "miss_ids": ["hard-code-host-credentials"]}
     assert "secret question text" not in str(got)
+
+
+def test_score_outputs_returns_empty_dict_for_none():
+    # langsmith calls process_outputs with outputs=None when the traced call raised; this must
+    # fail closed (empty dict), not crash with a spurious "process_outputs failed" warning.
+    assert _score_outputs(None) == {}
+
+
+def test_score_is_genuinely_undecorated_when_tracing_is_off_at_import_time():
+    # guards finding 1: conftest.py must clear LANGSMITH_TRACING before this module (and the
+    # evals.__main__ it imports) is collected, so @traced(...) never wraps with real
+    # langsmith.traceable, which marks its wrapper with __langsmith_traceable__.
+    from evals.__main__ import score
+
+    assert not hasattr(score, "__langsmith_traceable__")

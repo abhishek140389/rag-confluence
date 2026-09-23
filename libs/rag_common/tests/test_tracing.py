@@ -71,7 +71,36 @@ def test_with_text_included_only_when_the_payload_level_is_high_enough(monkeypat
     assert with_text("full", chunk_text="the actual chunk") == {"chunk_text": "the actual chunk"}
 
 
-def test_flush_is_a_safe_no_op_when_tracing_is_disabled():
+def test_flush_is_a_safe_no_op_when_tracing_is_disabled(monkeypatch):
     from rag_common.tracing import flush
 
+    called = []
+    monkeypatch.setattr("langsmith.run_trees.get_cached_client", lambda: called.append(True))
     flush()  # must not raise, must not touch the network
+    assert called == []  # disabled: get_cached_client must never even be reached
+
+
+def test_flush_drains_the_cached_client_with_a_finite_timeout_when_tracing_is_enabled(monkeypatch):
+    from rag_common.tracing import flush
+
+    calls = []
+
+    class FakeClient:
+        def flush(self, timeout=None):
+            calls.append(timeout)
+
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setattr("langsmith.run_trees.get_cached_client", lambda: FakeClient())
+    flush()
+    assert calls == [5]  # a real, finite timeout was passed, not an unbounded flush()
+
+
+def test_flush_swallows_errors_from_a_broken_client_when_tracing_is_enabled(monkeypatch):
+    from rag_common.tracing import flush
+
+    def broken():
+        raise ConnectionError("unreachable")
+
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setattr("langsmith.run_trees.get_cached_client", broken)
+    flush()  # must not raise: tracing must never break the pipeline

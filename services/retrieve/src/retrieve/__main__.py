@@ -53,7 +53,7 @@ def keyword_query(question: str) -> str:
 @traced(
     name="retrieve.rrf", run_type="chain",
     process_inputs=lambda i: safe_kv(list_sizes=[len(r) for r in i["rankings"]], k=i.get("k", RRF_K)),
-    process_outputs=lambda o: safe_kv(fused_chunk_ids=[i for i, _ in o]),
+    process_outputs=lambda o: safe_kv(fused_chunk_ids=[i for i, _ in o]) if o is not None else {},
 )
 def rrf(rankings: list[list[str]], k: int = RRF_K) -> list[tuple[str, float]]:
     """Reciprocal rank fusion: score(item) = sum over the lists of 1 / (k + rank), rank from 1.
@@ -76,23 +76,31 @@ def _search_inputs(inputs: dict) -> dict:
             **with_text("questions", question=inputs["question"])}
 
 
-def _search_outputs(outputs: list[tuple[Document, float]]) -> dict:
-    return safe_kv(chunk_ids=[d.metadata["chunk_id"] for d, _ in outputs], scores=[s for _, s in outputs])
+def _search_outputs(outputs: list[tuple[Document, float]] | None) -> dict:
+    if outputs is None:  # the traced call raised: langsmith calls process_outputs with None
+        return {}
+    return {**safe_kv(chunk_ids=[d.metadata["chunk_id"] for d, _ in outputs], scores=[s for _, s in outputs]),
+            **with_text("full", chunk_text=[d.page_content for d, _ in outputs])}
 
 
 def _vector_or_keyword_inputs(inputs: dict) -> dict:
     return {**safe_kv(k=inputs["k"]), **with_text("questions", question=inputs["question"])}
 
 
-def _vector_or_keyword_outputs(outputs: list[Document]) -> dict:
-    return safe_kv(count=len(outputs), chunk_ids=[d.metadata["chunk_id"] for d in outputs])
+def _vector_or_keyword_outputs(outputs: list[Document] | None) -> dict:
+    if outputs is None:  # the traced call raised
+        return {}
+    return {**safe_kv(count=len(outputs), chunk_ids=[d.metadata["chunk_id"] for d in outputs]),
+            **with_text("full", chunk_text=[d.page_content for d in outputs])}
 
 
 def _rerank_inputs(inputs: dict) -> dict:
     return {**safe_kv(candidate_count=len(inputs["docs"])), **with_text("questions", question=inputs["question"])}
 
 
-def _rerank_outputs(outputs: list[float]) -> dict:
+def _rerank_outputs(outputs: list[float] | None) -> dict:
+    if outputs is None:  # the traced call raised
+        return {}
     return safe_kv(scores=[round(s, 4) for s in outputs])
 
 
@@ -157,7 +165,10 @@ def build_backends(dsn: str, mode: str, *, prefix: bool = False) -> Backends:
     from sqlalchemy import create_engine, text
 
     store = open_store(dsn, make_embeddings())[0] if mode != "keyword" else None
-    engine = create_engine(dsn.replace("+asyncpg", "+psycopg"))
+    # hide_parameters=True: on a SQL error, SQLAlchemy's exception text otherwise includes the bound
+    # :q value, which is the question's words (see keyword_query below) -- that leaks question text
+    # into stderr and, once traced, into LangSmith's error field even under the default "ids" policy.
+    engine = create_engine(dsn.replace("+asyncpg", "+psycopg"), hide_parameters=True)
     sql = text(
         f'SELECT "{ID_COLUMN}", "{CONTENT_COLUMN}", page_id, "{METADATA_JSON_COLUMN}" FROM "{TABLE}" '
         f'WHERE "{TSV_COLUMN}" @@ to_tsquery(\'english\', :q) '

@@ -11,7 +11,14 @@ function's `process_inputs`/`process_outputs`, filtered by the payload policy be
 Payload policy (LANGSMITH_PAYLOAD, default "ids"): "ids" sends only ids, scores, timings and
 settings, never free text; "questions" also allows the user's question text; "full" also allows
 chunk text. Use `safe_kv()` for fields that are always fine to send, and `with_text(level, ...)`
-for a field that should only go out once the policy allows it."""
+for a field that should only go out once the policy allows it.
+
+`traced()` reads LANGSMITH_TRACING exactly once, at import time (when the `@traced(...)` decorator
+line runs), not per call. Setting or clearing the env var after the decorated module has already
+been imported has no effect on it: whatever `is_enabled()` returned at that moment is baked in.
+This is accepted, not a bug, because gate tests are guaranteed to import retrieve/evals modules
+with the var unset (see each service's tests/conftest.py, which pops it before test collection
+imports anything)."""
 import os
 from collections.abc import Callable
 from typing import Any
@@ -58,9 +65,13 @@ def flush() -> None:
     lose traces that were never flushed."""
     if not is_enabled():
         return
-    from langsmith import Client
+    from langsmith.run_trees import get_cached_client
 
     try:
-        Client().flush()
+        # get_cached_client(), not Client(): traceable()'s background sender uses the cached
+        # client's queue, and a fresh Client() here would be empty and drain nothing. timeout=5:
+        # long enough that a normal flush finishes, short enough that a stuck network doesn't
+        # hang a CLI command forever.
+        get_cached_client().flush(timeout=5)
     except Exception:
         pass  # tracing must never break the pipeline (unreachable LangSmith, bad key, etc.)
