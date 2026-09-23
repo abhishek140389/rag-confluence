@@ -1,0 +1,29 @@
+[project]
+name = "rag-extract"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "langchain-core>=1.0",
+    "rag-common",
+    "pypdf>=6.16",
+    "python-docx>=1.2",
+    "openpyxl>=3.1",
+    "python-pptx>=1.0",
+    "pytesseract>=0.3.13",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv.sources]
+rag-common = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/extract"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

@@ -5,23 +5,12 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 from rag_common import check, prune, write_atomic
-from rag_common.redact import redact
+from rag_common.redact import redact, redact_section
 
 from .storage import StorageToSections
 
 META = ("id", "title", "space_id", "version", "url")
 log = logging.getLogger("parse")
-
-
-def _redact_section(section: dict) -> dict:
-    """Redact both the text and the heading path (a heading could itself carry a secret)."""
-    markdown, found_md = redact(section["markdown"])
-    heading_path, found_hp = [], []
-    for h in section["heading_path"]:
-        clean, f = redact(h)
-        heading_path.append(clean)
-        found_hp += f
-    return {"heading_path": heading_path, "markdown": markdown}, found_md + found_hp
 
 
 def run(data_dir: Path) -> tuple[int, int]:
@@ -45,7 +34,7 @@ def run(data_dir: Path) -> tuple[int, int]:
         doc = Document(page_content=raw["body_storage"], metadata=meta)
         sections = []
         for d in transformer.transform_documents([doc]):
-            section, found = _redact_section({"heading_path": d.metadata["heading_path"], "markdown": d.page_content})
+            section, found = redact_section({"heading_path": d.metadata["heading_path"], "markdown": d.page_content})
             sections.append(section)
             redacted_kinds += found
         parsed = {"schema_version": 1, **doc.metadata, "sections": sections}

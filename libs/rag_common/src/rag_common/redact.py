@@ -21,6 +21,8 @@ output (on a second call, or a later pattern in this same call seeing an earlier
 redacted text). Both carry a negative lookahead so they refuse to start, or extend, into a
 [REDACTED: marker. The other patterns match a fixed literal prefix (AKIA, xox, gh?_, sq?_, eyJ)
 that a marker string can never contain, so they need no such guard."""
+import hashlib
+import json
 import re
 
 MARKER_GUARD = r"(?!\[REDACTED:)"  # never start (or extend) a match into an existing marker
@@ -72,3 +74,24 @@ def redact(text: str) -> tuple[str, list[str]]:
     for kind, pattern in _PATTERNS:
         text = clean(kind, pattern, text)
     return text, found
+
+
+def redact_section(section: dict) -> tuple[dict, list[str]]:
+    """Redact both the text and the heading path (a heading could itself carry a secret).
+    Shared by parse (page sections) and extract (attachment sections): one implementation,
+    used wherever a {heading_path, markdown} section is produced."""
+    markdown, found_md = redact(section["markdown"])
+    heading_path, found_hp = [], []
+    for h in section["heading_path"]:
+        clean, f = redact(h)
+        heading_path.append(clean)
+        found_hp += f
+    return {"heading_path": heading_path, "markdown": markdown}, found_md + found_hp
+
+
+def patterns_fingerprint() -> str:
+    """Stable hash of the current _PATTERNS table (kind, pattern text, flags). Changes whenever a
+    pattern is added, removed or edited, so a cache keyed on this fingerprint is invalidated the
+    moment redaction rules change (see extract's cache in decision 12 of the attachment brief)."""
+    table = [(kind, pattern.pattern, pattern.flags) for kind, pattern in _PATTERNS]
+    return hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()

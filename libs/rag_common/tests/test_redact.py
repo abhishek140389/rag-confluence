@@ -1,4 +1,6 @@
-from rag_common.redact import redact
+import re
+
+from rag_common.redact import patterns_fingerprint, redact, redact_section
 
 # Values below are synthetic fakes, not real secrets, shaped to match each pattern.
 
@@ -184,3 +186,47 @@ def test_page_ids_and_ordinary_confluence_urls_are_left_alone():
     text = "See https://abhishek1403.atlassian.net/wiki/spaces/WS1/pages/2424861/Jenkins+Pipeline"
     clean, found = redact(text)
     assert clean == text and found == []
+
+
+# --- redact_section: the single implementation shared by parse and (later) extract
+
+
+def test_redact_section_redacts_markdown_and_every_heading_in_order():
+    section = {"heading_path": ["T", "password=hunter2hunter2"], "markdown": "token=abcdefgh12345678"}
+    clean, found = redact_section(section)
+    assert clean["markdown"] == "token=[REDACTED:labelled-secret]"
+    assert clean["heading_path"] == ["T", "password=[REDACTED:labelled-secret]"]
+    assert found == ["labelled-secret", "labelled-secret"]  # markdown findings before heading findings
+
+
+def test_redact_section_does_not_mutate_its_input():
+    section = {"heading_path": ["T", "password=hunter2hunter2"], "markdown": "token=abcdefgh12345678"}
+    original = {"heading_path": list(section["heading_path"]), "markdown": section["markdown"]}
+    redact_section(section)
+    assert section == original
+
+
+def test_redact_section_with_no_secrets_is_left_alone():
+    section = {"heading_path": ["T", "Setup"], "markdown": "nothing secret here"}
+    clean, found = redact_section(section)
+    assert clean == section and found == []
+
+
+# --- patterns_fingerprint: detects any change to the redaction rules
+
+
+def test_patterns_fingerprint_is_64_hex_and_stable_across_calls():
+    fp1 = patterns_fingerprint()
+    fp2 = patterns_fingerprint()
+    assert fp1 == fp2
+    assert len(fp1) == 64
+    assert re.fullmatch(r"[0-9a-f]{64}", fp1)
+
+
+def test_patterns_fingerprint_changes_when_a_pattern_is_dropped(monkeypatch):
+    import rag_common.redact as redact_module
+
+    before = patterns_fingerprint()
+    monkeypatch.setattr(redact_module, "_PATTERNS", redact_module._PATTERNS[:-1])
+    after = patterns_fingerprint()
+    assert before != after

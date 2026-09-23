@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "chunk",
-  "description": "chunk -> embed. One searchable piece of a page, one JSON object per line in data/chunks/<page_id>.jsonl. chunk_id = page_id:section_idx:chunk_idx, deterministic so re-runs upsert. version=1",
+  "description": "chunk -> embed. One searchable piece of a page, one JSON object per line in data/chunks/<page_id>.jsonl. chunk_id = page_id:section_idx:chunk_idx for page text, page_id:att_id:section_idx:chunk_idx for attachment text (indices count within that attachment); opaque to consumers, deterministic so re-runs upsert. version=1",
   "type": "object",
   "required": ["schema_version", "chunk_id", "page_id", "title", "space_id", "version", "url", "heading_path", "section_idx", "chunk_idx", "text"],
   "additionalProperties": false,

@@ -87,6 +87,98 @@ def test_write_atomic_creates_missing_folders(tmp_path):
     assert f.read_text() == "x"
 
 
+def test_write_atomic_writes_bytes_exactly_and_leaves_no_temp_file(tmp_path):
+    f = tmp_path / "1.bin"
+    payload = bytes(range(256)) * 4  # includes NUL and every byte value, not decodable as utf-8
+    write_atomic(f, payload)
+    assert f.read_bytes() == payload
+    assert [p.name for p in tmp_path.iterdir()] == ["1.bin"]
+
+
+def test_write_atomic_bytes_round_trip_is_not_corrupted_by_any_encoding_step(tmp_path):
+    f = tmp_path / "1.bin"
+    payload = b"\xff\xfe\x00\x01binary\x80\x81data"
+    write_atomic(f, payload)
+    assert f.read_bytes() == payload
+
+
+RAW_ATTACHMENT = {"schema_version": 1, "id": "att1", "page_id": "1", "title": "notes.pdf",
+                   "media_type": "application/pdf", "version": 1, "size": 100,
+                   "sha256": "a" * 64}
+EXTRACTED_ATTACHMENT = {"schema_version": 1, "id": "att1", "page_id": "1", "title": "notes.pdf",
+                         "media_type": "application/pdf", "version": 1, "source_sha256": "a" * 64,
+                         "fingerprint": "b" * 64,
+                         "sections": [{"heading_path": ["notes.pdf", "Page 1"], "markdown": "x"}]}
+
+
+def test_raw_attachment_contract_accepts_a_valid_record():
+    check(RAW_ATTACHMENT, "raw_attachment.v1")
+
+
+@pytest.mark.parametrize("bad_id", ["2424877", "att../x", "att"])
+def test_raw_attachment_rejects_a_bad_id(bad_id):
+    with pytest.raises(ValidationError):
+        check({**RAW_ATTACHMENT, "id": bad_id}, "raw_attachment.v1")
+
+
+def test_raw_attachment_rejects_a_bad_page_id():
+    with pytest.raises(ValidationError):
+        check({**RAW_ATTACHMENT, "page_id": "abc"}, "raw_attachment.v1")
+
+
+@pytest.mark.parametrize("bad_media_type", ["image/svg+xml", "application/msword"])
+def test_raw_attachment_rejects_unsupported_media_types(bad_media_type):
+    with pytest.raises(ValidationError):
+        check({**RAW_ATTACHMENT, "media_type": bad_media_type}, "raw_attachment.v1")
+
+
+def test_raw_attachment_rejects_a_short_sha256():
+    with pytest.raises(ValidationError):
+        check({**RAW_ATTACHMENT, "sha256": "a" * 63}, "raw_attachment.v1")
+
+
+def test_raw_attachment_rejects_negative_size():
+    with pytest.raises(ValidationError):
+        check({**RAW_ATTACHMENT, "size": -1}, "raw_attachment.v1")
+
+
+def test_raw_attachment_rejects_an_extra_property():
+    with pytest.raises(ValidationError):
+        check({**RAW_ATTACHMENT, "extra": "nope"}, "raw_attachment.v1")
+
+
+def test_extracted_attachment_accepts_a_valid_record_and_empty_sections():
+    check(EXTRACTED_ATTACHMENT, "extracted_attachment.v1")
+    check({**EXTRACTED_ATTACHMENT, "sections": []}, "extracted_attachment.v1")
+
+
+def test_extracted_attachment_rejects_a_section_with_empty_heading_path():
+    bad = {**EXTRACTED_ATTACHMENT, "sections": [{"heading_path": [], "markdown": "x"}]}
+    with pytest.raises(ValidationError):
+        check(bad, "extracted_attachment.v1")
+
+
+def test_extracted_attachment_rejects_a_section_with_empty_markdown():
+    bad = {**EXTRACTED_ATTACHMENT, "sections": [{"heading_path": ["x"], "markdown": ""}]}
+    with pytest.raises(ValidationError):
+        check(bad, "extracted_attachment.v1")
+
+
+def test_extracted_attachment_rejects_an_extra_key_inside_a_section():
+    bad = {**EXTRACTED_ATTACHMENT, "sections": [{"heading_path": ["x"], "markdown": "x", "extra": 1}]}
+    with pytest.raises(ValidationError):
+        check(bad, "extracted_attachment.v1")
+
+
+def test_extracted_attachment_rejects_a_bad_fingerprint():
+    with pytest.raises(ValidationError):
+        check({**EXTRACTED_ATTACHMENT, "fingerprint": "not-hex"}, "extracted_attachment.v1")
+
+
+def test_chunk_contract_accepts_an_attachment_shaped_chunk_id():
+    check({**CHUNK, "chunk_id": "2424861:att2424877:0:0"}, "chunk.v1")
+
+
 GOLDEN = {"id": "q1", "question": "what is the thing here", "expected_page_ids": ["1"]}
 
 
