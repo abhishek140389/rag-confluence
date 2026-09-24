@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="confluence-host" content="{{CONFLUENCE_HOST}}">
+<meta name="texts" content="{{TEXTS}}">
+<title>Ask the wiki</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>Ask the wiki</h1>
+    <p class="muted">Answers come only from the indexed Confluence pages.</p>
+  </header>
+  <form id="form" autocomplete="off">
+    <label for="q">Your question</label>
+    <textarea id="q" name="q" rows="3" maxlength="2000" autofocus></textarea>
+    <div class="row">
+      <button id="ask" type="submit">Ask</button>
+      <span id="status" class="muted" role="status" aria-live="polite"></span>
+    </div>
+  </form>
+  <section id="result" aria-label="Answer" tabindex="-1" hidden>
+    <div id="refusal" class="refusal" hidden></div>
+    <div id="answer" class="answer"></div>
+    <div id="sources" hidden>
+      <h2>Sources</h2>
+      <ol id="source-list"></ol>
+    </div>
+    <p id="meta" class="muted small"></p>
+  </section>
+  <p id="error" class="error" role="alert" hidden></p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local answer stack: pgvector, then retrieve/llm/answer servers on 127.0.0.1.
+# Local answer stack: pgvector, then retrieve/llm/answer servers and the chat UI on 127.0.0.1.
 #   scripts/local_stack.sh [start]   start everything, wait for /health, stop on Ctrl-C
 #   scripts/local_stack.sh stop      stop what a previous start left behind
 #   scripts/local_stack.sh --dry-run print the plan (no processes, no docker), then exit
@@ -38,7 +38,8 @@ export DATA_DIR
 RETRIEVE_URL="${RETRIEVE_URL:-http://127.0.0.1:8001}"
 LLM_URL="${LLM_URL:-http://127.0.0.1:8002}"
 ANSWER_URL="${ANSWER_URL:-http://127.0.0.1:8003}"
-export RETRIEVE_URL LLM_URL ANSWER_URL
+CHAT_UI_URL="${CHAT_UI_URL:-http://127.0.0.1:8004}"
+export RETRIEVE_URL LLM_URL ANSWER_URL CHAT_UI_URL
 # The reranker score is the only relevance signal the gate can use, so a threshold implies rerank mode.
 RETRIEVE_MODE="${RETRIEVE_MODE:-$([[ -n "${ANSWER_MIN_SCORE:-}" ]] && echo hybrid+rerank || echo hybrid)}"
 WAIT_SECS="${WAIT_SECS:-180}"
@@ -48,15 +49,17 @@ port_of() {  # loopback only: refuse anything that would expose an unauthenticat
   [[ "$1" =~ ^http://127\.0\.0\.1:([0-9]{2,5})$ ]] || { echo "refusing $1: must be http://127.0.0.1:<port>" >&2; exit 64; }
   echo "${BASH_REMATCH[1]}"
 }
-RP="$(port_of "$RETRIEVE_URL")"; LP="$(port_of "$LLM_URL")"; AP="$(port_of "$ANSWER_URL")"
+RP="$(port_of "$RETRIEVE_URL")"; LP="$(port_of "$LLM_URL")"; AP="$(port_of "$ANSWER_URL")"; CP="$(port_of "$CHAT_UI_URL")"
 
 # name|directory|command
 SVC=(
   "retrieve|$ROOT/services/retrieve|uv run python -m retrieve serve --mode $RETRIEVE_MODE --port $RP"
   "llm|$ROOT|uv run --package rag-llm python -m llm serve --port $LP"
   "answer|$ROOT|uv run --package rag-answer python -m answer serve --port $AP"
+  # keep `--port N` LAST: is_ours matches " serve " and a command line ending in `--port N`
+  "chat-ui|$ROOT|uv run --package rag-chat python -m chat serve --port $CP"
 )
-URLS=("$RETRIEVE_URL" "$LLM_URL" "$ANSWER_URL")
+URLS=("$RETRIEVE_URL" "$LLM_URL" "$ANSWER_URL" "$CHAT_UI_URL")
 
 if [[ $DRY == 1 ]]; then
   echo "DATA_DIR=$DATA_DIR  logs=$LOGS"
@@ -148,7 +151,7 @@ for i in "${!SVC[@]}"; do
   done
   echo "$n up: ${URLS[$i]}"
 done
-echo "ready. try: cd services/chat && uv run python -m chat ask \"...\"   (Ctrl-C to stop)"
+echo "ready. chat UI: $CHAT_UI_URL   or: cd services/chat && uv run python -m chat ask \"...\"   (Ctrl-C to stop)"
 while true; do
   for pid in "${CHILDREN[@]}"; do
     kill -0 "$pid" 2>/dev/null || { echo "a service exited (pid $pid), see $LOGS/*.log; stopping" >&2; exit 1; }

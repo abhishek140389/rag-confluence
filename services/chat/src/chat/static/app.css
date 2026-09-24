@@ -1,0 +1,44 @@
+:root {
+  --bg: #ffffff; --fg: #1b1f24; --muted: #59636e; --line: #d0d7de; --accent: #0b5cad;
+  --btn-bg: #0b5cad; --btn-fg: #ffffff; --refuse-bg: #fff4e0; --refuse-line: #c77700;
+  --error-bg: #ffebe9; --error-line: #cf222e; --focus: #0b5cad;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12161b; --fg: #e6edf3; --muted: #9aa5b1; --line: #30363d; --accent: #79b8ff;
+    --btn-bg: #2f81f7; --btn-fg: #ffffff; --refuse-bg: #2b2110; --refuse-line: #d29922;
+    --error-bg: #3b1219; --error-line: #f85149; --focus: #79b8ff;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg); line-height: 1.5;
+  font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+main { max-width: 46rem; margin: 0 auto; padding: 1.5rem 16px 3rem; }
+h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
+.muted { color: var(--muted); margin: 0; }
+.small { font-size: .85rem; margin-top: 1.5rem; }
+label { display: block; font-weight: 600; margin: 1.5rem 0 .5rem; }
+textarea {
+  display: block; width: 100%; min-width: 0; max-width: 100%; margin: 0; font: inherit; color: inherit; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: .6rem; resize: vertical;
+}
+textarea:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.row { display: flex; align-items: center; gap: .75rem; margin-top: .75rem; }
+button {
+  font: inherit; font-weight: 600; color: var(--btn-fg); background: var(--btn-bg);
+  border: 0; border-radius: 6px; padding: .5rem 1.25rem; cursor: pointer;
+}
+button:disabled { opacity: .6; cursor: progress; }
+.answer { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1.5rem; }
+.refusal, .error {
+  border-left: 4px solid; border-radius: 4px; padding: .75rem 1rem; margin-top: 1.5rem; overflow-wrap: anywhere;
+}
+.refusal { background: var(--refuse-bg); border-color: var(--refuse-line); }
+.error { background: var(--error-bg); border-color: var(--error-line); }
+ol { list-style: none; padding: 0; margin: 0; } /* items carry their own [n] */
+li { margin-bottom: .5rem; overflow-wrap: anywhere; }
+a { color: var(--accent); }
+[hidden] { display: none !important; }
