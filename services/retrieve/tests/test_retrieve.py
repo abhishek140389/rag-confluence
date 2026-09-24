@@ -8,7 +8,8 @@ from retrieve.__main__ import Backends, keyword_query, main, retrieve, rrf
 
 def doc(chunk_id, text="t"):
     return Document(page_content=text, metadata={"chunk_id": chunk_id, "page_id": chunk_id.split(":")[0],
-                                                 "heading_path": ["T", "H"]})
+                                                 "heading_path": ["T", "H"],
+                                                 "title": "T", "url": f"https://x/{chunk_id.split(':')[0]}"})
 
 
 def backends(vector=(), keyword=(), rerank=None):
@@ -316,3 +317,139 @@ def test_keyword_search_sql_errors_never_expose_the_question_words_in_the_engine
     assert "password" not in str(exc_info.value)
     assert "secret" not in str(exc_info.value)
 
+
+
+# --- U2: online path (search_hits, /search, keyword url/title)
+
+import logging  # noqa: E402
+
+from rag_common import check  # noqa: E402
+from rag_common.http import dispatch  # noqa: E402
+
+from retrieve.__main__ import (KEYWORD_SQL, _serve_inputs, _serve_outputs, hit_from, keyword_row_to_doc,  # noqa: E402
+                               routes, search_hits)
+
+
+def search_call(b, mode="hybrid", **req):
+    body = json.dumps({"schema_version": 1, "user_ref": "u1", "question": "how", **req}).encode()
+    return dispatch(routes(b, mode), "POST", "/search", body, "retrieve")
+
+
+def test_search_hits_carry_text_url_title_heading_and_pass_the_contract():
+    b, _ = backends(vector=["1:0:0", "2:0:0"])
+    status, out = search_call(b, "vector")
+    assert status == 200 and out["mode"] == "vector"
+    assert [h["chunk_id"] for h in out["hits"]] == ["1:0:0", "2:0:0"]
+    h = out["hits"][0]
+    assert (h["title"], h["url"], h["heading_path"], h["text"]) == ("T", "https://x/1", ["T", "H"], "t")
+    check(out, "search_response.v1")
+
+
+def test_embedded_prefix_is_stripped_exactly_once_and_inner_blank_lines_survive():
+    d = doc("1:0:0", "T > H\n\nfirst para\n\nT > H\n\nsecond")
+    assert hit_from(d, 1.0)["text"] == "first para\n\nT > H\n\nsecond"
+    d = doc("1:0:0", "no prefix here\n\nmore")  # already clean text is kept whole
+    assert hit_from(d, 1.0)["text"] == "no prefix here\n\nmore"
+
+
+def test_empty_title_falls_back_to_page_title_and_empty_url_skips_the_hit_not_the_response(caplog):
+    b, _ = backends(vector=["1:0:0", "2:0:0", "3:0:0"])
+    real = b.vector
+
+    def patched(q, k):
+        ds = real(q, k)
+        ds[0].metadata["title"] = ""    # title lost; heading_path[0] is the page title
+        ds[1].metadata["url"] = ""      # cannot be cited
+        return ds
+    b.vector = patched
+    with caplog.at_level(logging.WARNING, logger="retrieve"):
+        status, out = search_call(b, "vector")
+    assert status == 200
+    assert [h["chunk_id"] for h in out["hits"]] == ["1:0:0", "3:0:0"]
+    assert out["hits"][0]["title"] == "T"
+    assert "2:0:0" in caplog.text
+    check(out, "search_response.v1")
+
+
+def test_hit_with_only_the_heading_prefix_as_text_is_skipped():
+    assert hit_from(doc("1:0:0", "T > H\n\n"), 1.0) is None
+
+
+def test_top_is_honoured_defaults_to_5_and_bad_requests_are_400():
+    b, _ = backends(vector=[f"{i}:0:0" for i in range(1, 12)])
+    assert len(search_call(b, "vector")[1]["hits"]) == 5
+    assert len(search_call(b, "vector", top=3)[1]["hits"]) == 3
+    assert search_call(b, "vector", top=0)[0] == 400
+    assert search_call(b, "vector", user_ref="a@b.com")[0] == 400
+
+
+def test_search_order_matches_retrieve_run_for_every_mode():
+    vec, kw = ["1:0:0", "2:0:0", "3:0:0", "4:0:0"], ["3:0:0", "9:0:0", "1:0:0"]
+    for mode in ("vector", "keyword", "hybrid", "hybrid+rerank"):
+        b, _ = backends(vector=vec, keyword=kw, rerank=lambda docs: [len(d.metadata["chunk_id"]) + int(d.metadata["page_id"]) % 3
+                                                                    for d in docs])
+        expected = retrieve("how", b, mode, top=20)
+        _, out = search_call(b, mode, top=20)
+        assert [h["chunk_id"] for h in out["hits"]] == [r["chunk_id"] for r in expected]
+        assert [h["score"] for h in out["hits"]] == [r["score"] for r in expected]
+
+
+def test_keyword_row_mapper_puts_url_and_title_in_metadata():
+    row = ("5:1:0", "body", "5", "https://x/5", "Five", '{"heading_path": ["Five", "H"], "chunk_idx": 0}')
+    d = keyword_row_to_doc(row)
+    assert d.metadata["url"] == "https://x/5" and d.metadata["title"] == "Five"
+    assert d.metadata["heading_path"] == ["Five", "H"] and d.metadata["chunk_id"] == "5:1:0"
+    assert hit_from(d, 1.0)["url"] == "https://x/5"
+    assert keyword_row_to_doc(("a", "b", "1", "u", "t", {"k": 1})).metadata["k"] == 1  # jsonb already a dict
+
+
+def test_keyword_sql_selects_url_and_title_in_the_order_the_mapper_reads():
+    cols = KEYWORD_SQL.split(" FROM ")[0]
+    assert cols.split(", ")[2:5] == ["page_id", "url", "title"]
+
+
+def test_serve_payloads_never_carry_question_or_chunk_text_under_ids(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "ids")
+    req = {"request_id": "r1", "user_ref": "u1", "question": "SECRET QUESTION", "top": 3}
+    i = _serve_inputs({"req": req, "backends": object(), "mode": "hybrid"})
+    o = _serve_outputs({"hits": [{"chunk_id": "1:0:0", "text": "SECRET CHUNK"}]})
+    assert "SECRET" not in json.dumps([i, o])
+    assert i["request_id"] == "r1" and o["chunk_ids"] == ["1:0:0"]
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "full")
+    assert "SECRET QUESTION" in json.dumps(_serve_inputs({"req": req, "backends": None, "mode": "hybrid"}))
+    assert _serve_outputs(None) == {}
+
+
+def test_serve_command_builds_backends_once_and_serves_loopback_unthreaded():
+    b, _ = backends(vector=["1:0:0"])
+    built, served = [], {}
+    assert main(["serve", "--mode", "vector", "--port", "8123"],
+                make_backends=lambda *a, **k: built.append(a) or b,
+                serve_fn=lambda r, **kw: served.update(routes=r, **kw)) == 0
+    assert len(built) == 1 and served["port"] == 8123 and served["threaded"] is False
+    assert "POST /search" in served["routes"]
+
+
+def test_ask_prints_title_and_url(capsys):
+    b, _ = backends(vector=["7:0:0"])
+    main(["ask", "q", "--mode", "vector"], make_backends=lambda *a, **k: b)
+    assert "https://x/7" in capsys.readouterr().out
+
+
+def test_empty_title_never_falls_back_to_a_section_heading():
+    d = doc("1:0:0")
+    d.metadata.update(title="", heading_path=["", "Install"])
+    assert hit_from(d, 1.0) is None
+    d.metadata["heading_path"] = ["Real Title", "Install"]
+    assert hit_from(d, 1.0)["title"] == "Real Title"
+
+
+def test_serve_passes_fetch_to_the_search_call():
+    body = json.dumps({"schema_version": 1, "user_ref": "u1", "request_id": "r", "question": "q"}).encode()
+    b, calls = backends(vector=["1:0:0"])
+    assert dispatch(routes(b, "vector", 50), "POST", "/search", body, "retrieve")[0] == 200
+    assert calls["vector"] == [("q", 50)]
+    b, calls = backends(vector=["1:0:0"])  # the CLI flag reaches the routes too
+    main(["serve", "--mode", "vector", "--fetch", "7"], make_backends=lambda *a, **k: b,
+         serve_fn=lambda r, **kw: dispatch(r, "POST", "/search", body, "retrieve"))
+    assert calls["vector"] == [("q", 7)]
