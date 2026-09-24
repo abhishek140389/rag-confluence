@@ -1,0 +1,235 @@
+"""Question -> grounded answer with [n] citations, or a refusal. All deterministic except the model call.
+
+Flow: search (retrieve serve) -> retrieval gate -> numbered context -> llm (services/llm) -> parse_reply.
+Refusal has three layers, none needing a second model call: (a) weak retrieval (no hits, or the
+cross-encoder score of the best hit is below ANSWER_MIN_SCORE), (b) the model says NO_ANSWER,
+(c) the reply carries no valid [n] citation. Only HTTP to other services: no LLM SDK is imported here.
+Logs and traces carry ids and timings only; question, answer and chunk text stay out unless the
+LANGSMITH_PAYLOAD level allows it (see rag_common.tracing)."""
+import argparse
+import json
+import logging
+import os
+import re
+import sys
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+
+from rag_common import ValidationError, check, load_jsonl, write_atomic
+from rag_common.http import Route, UpstreamError, post_json, serve
+from rag_common.tracing import flush, safe_kv, traced, with_text
+
+log = logging.getLogger("rag.answer")
+PROMPT_VERSION = "answer.v1"  # the prompt file name, surfaced in every response
+SENTINEL = "NO_ANSWER"
+_MARKER = re.compile(r"\[(\d+)\]")
+_FAKE_HEADER = re.compile(r"(?m)^[ \t]*\[(\d+)\]")  # a page line must not look like one of our numbered block headers
+_CONTEXT_TAG = re.compile(r"</?\s*context", re.I)  # a page must not be able to close our data wrapper
+
+
+def load_prompt(version: str = PROMPT_VERSION) -> str:
+    return (resources.files("answer") / "prompts" / f"{version}.txt").read_text(encoding="utf-8").strip()
+
+
+@dataclass(frozen=True)
+class Config:
+    min_score: float | None = None  # rerank-score gate; None = off
+    top: int = 5
+    budget_chars: int = 12000  # context size cap, whole blocks only
+    max_tokens: int = 1024
+
+
+def load_config(env: dict[str, str] | os._Environ = os.environ) -> Config:
+    raw = env.get("ANSWER_MIN_SCORE", "").strip()
+    cfg = Config(min_score=float(raw) if raw else None,
+                 top=int(env.get("ANSWER_TOP") or 5),
+                 budget_chars=int(env.get("ANSWER_CONTEXT_CHARS") or 12000),
+                 max_tokens=int(env.get("ANSWER_MAX_TOKENS") or 1024))
+    if not 1 <= cfg.top <= 20 or cfg.budget_chars < 1 or not 1 <= cfg.max_tokens <= 4096:
+        raise ValueError("ANSWER_TOP must be 1..20, ANSWER_CONTEXT_CHARS >= 1, ANSWER_MAX_TOKENS 1..4096")
+    return cfg
+
+
+@dataclass
+class Deps:
+    search: Callable[[dict], dict]  # search_request.v1 -> search_response.v1
+    complete: Callable[[dict], dict]  # llm_request.v1 -> llm_response.v1
+
+
+def real_deps(retrieve_url: str, llm_url: str) -> Deps:
+    return Deps(
+        search=lambda r: post_json(f"{retrieve_url.rstrip('/')}/search", r, "search_request.v1", "search_response.v1"),
+        complete=lambda r: post_json(f"{llm_url.rstrip('/')}/complete", r, "llm_request.v1", "llm_response.v1", timeout=120))
+
+
+def _block(n: int, hit: dict) -> str:
+    head = " > ".join([hit["title"], *hit["heading_path"]])
+    body = _FAKE_HEADER.sub(r"(\1)", hit["text"])
+    return _CONTEXT_TAG.sub("[tag removed]", f"[{n}] {head} ({hit['url']})\n{body}")
+
+
+def build_prompt(question: str, hits: list[dict], budget_chars: int) -> tuple[str, str, list[dict]]:
+    """-> (system, user, used_hits). Blocks are numbered 1.. in hit order. Lowest-ranked blocks are
+    dropped whole until the context fits; the top block is always kept, even if it alone is over budget."""
+    used, size = [], 0
+    for hit in hits:
+        block = _block(len(used) + 1, hit)
+        if used and size + len(block) > budget_chars:
+            break
+        used.append(hit)
+        size += len(block)
+    blocks = "\n\n".join(_block(i, h) for i, h in enumerate(used, 1))
+    user = f"<context>\n{blocks}\n</context>\n\nQuestion: {question}"
+    return load_prompt(), user, used
+
+
+def parse_reply(text: str, hits: list[dict], request_id: str = "-") -> tuple[str, list[dict], str | None]:
+    """-> (answer, citations, refusal_reason). hits are the blocks the model saw, in numbered order.
+    Markers pointing at a block that does not exist are removed from the text and counted."""
+    text = text.strip()
+    if text == SENTINEL:
+        return "", [], "model_declined"
+    bad = [m for m in _MARKER.findall(text) if not 1 <= int(m) <= len(hits)]
+    if bad:
+        log.warning("answer.bad_citation request_id=%s dropped=%d", request_id, len(bad))
+    text = _MARKER.sub(lambda m: m.group(0) if 1 <= int(m.group(1)) <= len(hits) else "", text).strip()
+    order: list[int] = []
+    for m in _MARKER.findall(text):
+        if int(m) not in order:
+            order.append(int(m))
+    if not order:
+        return "", [], "no_citation"
+    cites = [{"n": n, "chunk_id": hits[n - 1]["chunk_id"], "page_id": hits[n - 1]["page_id"],
+              "url": hits[n - 1]["url"], "title": hits[n - 1]["title"]} for n in order]
+    return text, cites, None
+
+
+def _upstream(name: str, fn: Callable[[dict], dict], req: dict) -> dict:
+    try:
+        return fn(req)
+    except UpstreamError as e:  # name the upstream; a 4xx from it is our bug or theirs, not the caller's
+        keep = e.status in (429, 503)  # any other status becomes 502 with a neutral code, so a client never blames the user
+        raise UpstreamError(e.status if keep else 502, e.code if keep else "upstream_error", f"{name}: {e.message}") from e
+    except ValueError as e:
+        raise UpstreamError(502, "upstream_error", f"{name}: bad exchange ({type(e).__name__})") from e
+
+
+def _ms(t0: float) -> int:
+    return int((time.monotonic() - t0) * 1000)
+
+
+def _refusal(reason: str, rid: str, timings: dict) -> dict:
+    return {"schema_version": 1, "request_id": rid, "answer": "", "refused": True, "refusal_reason": reason,
+            "citations": [], "prompt_version": PROMPT_VERSION, "timings_ms": timings}
+
+
+def _answer_inputs(inputs: dict) -> dict:
+    req = inputs["req"]
+    return {**safe_kv(request_id=req.get("request_id"), user_ref=req["user_ref"]),
+            **with_text("questions", question=req["question"])}
+
+
+def _answer_outputs(outputs: tuple[dict, dict] | None) -> dict:
+    if outputs is None:  # the traced call raised
+        return {}
+    resp, meta = outputs
+    return {**safe_kv(refused=resp["refused"], refusal_reason=resp.get("refusal_reason"),
+                      cited_page_ids=[c["page_id"] for c in resp["citations"]], prompt_version=resp["prompt_version"],
+                      timings=resp["timings_ms"], **meta),
+            **with_text("full", answer=resp["answer"])}
+
+
+@traced(name="answer.answer", run_type="chain", process_inputs=_answer_inputs, process_outputs=_answer_outputs)
+def _answer(req: dict, deps: Deps, cfg: Config) -> tuple[dict, dict]:
+    t0 = time.monotonic()
+    rid = req.get("request_id") or uuid.uuid4().hex
+    try:
+        return _answer_body(req, deps, cfg, rid, t0)
+    except Exception:
+        log.info("answer.done request_id=%s user_ref=%s status=error ms_total=%d", rid, req["user_ref"], _ms(t0))
+        raise
+
+
+def _answer_body(req: dict, deps: Deps, cfg: Config, rid: str, t0: float) -> tuple[dict, dict]:
+    found = _upstream("retrieve", deps.search, {"schema_version": 1, "request_id": rid, "user_ref": req["user_ref"],
+                                                "question": req["question"], "top": cfg.top})
+    ms_retrieve = _ms(t0)
+    hits, mode = found["hits"], found["mode"]
+    if cfg.min_score is not None and mode != "hybrid+rerank":
+        # RRF scores are rank-only (the top hit scores ~the same for every question), so a threshold on them is noise.
+        msg = f"ANSWER_MIN_SCORE is set but retrieve runs mode {mode!r}; use hybrid+rerank or unset it"
+        log.error("answer.misconfigured request_id=%s %s", rid, msg)  # the http layer logs only the exception type
+        raise ValueError(msg)
+    meta = {"mode": mode, "hit_chunk_ids": [h["chunk_id"] for h in hits], "top_score": hits[0]["score"] if hits else None}
+    if not hits or (cfg.min_score is not None and hits[0]["score"] < cfg.min_score):
+        resp = _refusal("weak_retrieval", rid, {"retrieve": ms_retrieve, "llm": 0, "total": _ms(t0)})
+    else:
+        system, user, used = build_prompt(req["question"], hits, cfg.budget_chars)
+        t1 = time.monotonic()
+        out = _upstream("llm", deps.complete, {
+            "schema_version": 1, "request_id": rid, "user_ref": req["user_ref"], "purpose": "answer", "system": system,
+            "messages": [{"role": "user", "content": user}], "max_tokens": cfg.max_tokens, "temperature": 0})
+        ms_llm = _ms(t1)
+        meta["stop_reason"] = out["stop_reason"]
+        if out["stop_reason"] == "max_tokens":
+            log.warning("answer.truncated request_id=%s", rid)
+        text, cites, reason = parse_reply(out["text"], used, rid)
+        timings = {"retrieve": ms_retrieve, "llm": ms_llm, "total": _ms(t0)}
+        if reason:
+            resp = {**_refusal(reason, rid, timings), "model_id": out["model_id"]}
+        else:
+            resp = {"schema_version": 1, "request_id": rid, "answer": text, "refused": False, "citations": cites,
+                    "prompt_version": PROMPT_VERSION, "model_id": out["model_id"], "timings_ms": timings}
+    log.info("answer.done request_id=%s user_ref=%s refused=%s reason=%s cited_page_ids=%s ms_retrieve=%d ms_llm=%d ms_total=%d",
+             rid, req["user_ref"], resp["refused"], resp.get("refusal_reason"),
+             ",".join(c["page_id"] for c in resp["citations"]), *(resp["timings_ms"][k] for k in ("retrieve", "llm", "total")))
+    return resp, meta
+
+
+def answer(req: dict, deps: Deps, cfg: Config) -> dict:
+    """req is a validated answer_request.v1 -> answer_response.v1. UpstreamError names retrieve or llm."""
+    return _answer(req, deps, cfg)[0]
+
+
+def run(data_dir: Path, deps: Deps, cfg: Config) -> int:
+    """Answer every line of answer_golden.jsonl in order, write one answer_response.v1 line each."""
+    golden = load_jsonl(data_dir / "answer_golden.jsonl", "answer_golden.v1")
+    lines = []
+    for g in golden:
+        resp = answer({"request_id": g["id"], "user_ref": "eval", "question": g["question"]}, deps, cfg)
+        check(resp, "answer_response.v1")
+        lines.append(json.dumps(resp, ensure_ascii=False))
+    write_atomic(data_dir / "answers" / "results.jsonl", "\n".join(lines) + ("\n" if lines else ""))
+    print(f"answered {len(lines)} questions")
+    return 0
+
+
+def main(argv: list[str] | None = None, make_deps: Callable[[], Deps] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="answer")
+    ap.add_argument("command", choices=("serve", "run"))
+    ap.add_argument("--port", type=int, default=8003)
+    ap.add_argument("--data-dir", type=Path, default=Path(os.environ.get("DATA_DIR", "data")))
+    a = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    try:
+        cfg = load_config()
+        deps = (make_deps or (lambda: real_deps(os.environ.get("RETRIEVE_URL", "http://127.0.0.1:8001"),
+                                                os.environ.get("LLM_URL", "http://127.0.0.1:8002"))))()
+        if a.command == "run":
+            return run(a.data_dir, deps, cfg)
+        serve({"POST /answer": Route("answer_request.v1", "answer_response.v1", lambda r: answer(r, deps, cfg))},
+              port=a.port, threaded=True, service="answer")
+        return 0
+    except (OSError, ValueError, UpstreamError, ValidationError) as e:
+        print(f"error: {type(e).__name__}: {getattr(e, 'message', None) or e}", file=sys.stderr)
+        return 2
+    finally:
+        flush()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
