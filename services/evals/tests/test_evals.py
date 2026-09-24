@@ -177,3 +177,154 @@ def test_score_is_genuinely_undecorated_when_tracing_is_off_at_import_time():
     from evals.__main__ import score
 
     assert not hasattr(score, "__langsmith_traceable__")
+
+
+# --- answer-score (all content synthetic)
+
+from evals.__main__ import _answer_outputs, answer_score, main as _main  # noqa: E402
+from rag_common import check as _check, load_jsonl  # noqa: E402
+
+
+def ag(qid, expected, question="synthetic question text"):
+    if expected is None:
+        return {"id": qid, "question": question, "answerable": False, "expected_page_ids": []}
+    return {"id": qid, "question": question, "answerable": True, "expected_page_ids": expected,
+            "reference_answer": "synthetic reference"}
+
+
+def ar(qid, pages=None, reason="model_declined"):
+    base = {"schema_version": 1, "request_id": qid, "prompt_version": "answer.v1",
+            "timings_ms": {"retrieve": 1, "llm": 2, "total": 3}}
+    if pages is None:
+        return {**base, "answer": "no", "refused": True, "refusal_reason": reason, "citations": []}
+    cites = [{"n": i, "chunk_id": f"{p}:0:0", "page_id": p, "url": f"http://x/{p}", "title": "t"}
+             for i, p in enumerate(pages, 1)]
+    return {**base, "answer": "yes [1]", "refused": False, "citations": cites, "model_id": "m"}
+
+
+WORKED_GOLDEN = [ag("a1", ["10"]), ag("a2", ["20"]), ag("a3", ["30"]), ag("a4", ["40", "41"]),
+                 ag("u1", None), ag("u2", None)]
+WORKED_RESULTS = [ar("a1", ["10", "99"]),                  # hit; cited 2 pages, 1 expected
+                  ar("a2", ["21"]),                        # answered, wrong page; cited 1, 0 expected
+                  ar("a3", reason="weak_retrieval"),       # refused answerable: not answered, out of citation_hit
+                  ar("a4", ["41"]),                        # hit; cited 1, 1 expected
+                  ar("u1", reason="model_declined"),       # correct refusal
+                  ar("u2", ["50"])]                        # answered an unanswerable: not refused
+# answerable_answered = 3/4, citation_hit = 2/3 (a1, a4 of a1, a2, a4), precision = 2/4 (cited 4, ok 2),
+# unanswerable_refused = 1/2, reasons {model_declined: 1, weak_retrieval: 1}
+
+
+def test_answer_metrics_on_a_worked_example():
+    m = answer_score(WORKED_GOLDEN, WORKED_RESULTS)
+    assert m["answerable_answered"] == pytest.approx(0.75)
+    assert m["citation_hit"] == pytest.approx(2 / 3)
+    assert m["citation_precision"] == pytest.approx(0.5)
+    assert m["unanswerable_refused"] == pytest.approx(0.5)
+    assert m["refusal_reasons"] == {"model_declined": 1, "weak_retrieval": 1}
+    assert m["misses"] == [{"id": "a2", "why": "wrong_citation"}, {"id": "a3", "why": "refused_answerable"},
+                           {"id": "u2", "why": "answered_unanswerable"}]
+
+
+def test_answer_score_join_errors():
+    with pytest.raises(ValueError, match="a2"):
+        answer_score(WORKED_GOLDEN, [x for x in WORKED_RESULTS if x["request_id"] != "a2"])
+    with pytest.raises(ValueError, match="zzz"):
+        answer_score(WORKED_GOLDEN, [*WORKED_RESULTS, ar("zzz", ["1"])])
+    with pytest.raises(ValueError, match="duplicate.*a1"):
+        answer_score(WORKED_GOLDEN, [*WORKED_RESULTS, ar("a1", ["10"])])
+    with pytest.raises(ValueError, match="duplicate.*a1"):
+        answer_score([*WORKED_GOLDEN, WORKED_GOLDEN[0]], WORKED_RESULTS)
+
+
+def test_score_rejects_duplicate_golden_ids():
+    with pytest.raises(ValueError, match="duplicate.*q1"):
+        score([g("q1", ["1"]), g("q1", ["1"])], [r("q1", ["1"])])
+
+
+@pytest.mark.parametrize("flag", ["--min-answered", "--min-citation", "--min-refused"])
+@pytest.mark.parametrize("bad", ["nan", "inf", "-0.1", "1.5"])
+def test_answer_score_rejects_bad_thresholds(tmp_path, flag, bad):
+    answer_setup(tmp_path)
+    with pytest.raises(SystemExit) as e:
+        main(["answer-score", "--data-dir", str(tmp_path), flag, bad])
+    assert e.value.code == 2
+
+
+@pytest.mark.parametrize("ok", ["0", "1"])
+def test_answer_score_accepts_boundary_thresholds(tmp_path, ok):
+    answer_setup(tmp_path)
+    argv = ["answer-score", "--data-dir", str(tmp_path)]
+    assert main([*argv, "--min-answered", ok, "--min-citation", "0", "--min-refused", "0"]) in (0, 1)
+
+
+def test_answer_score_needs_both_kinds_of_question():
+    with pytest.raises(ValueError, match="unanswerable"):
+        answer_score([ag("a1", ["1"])], [ar("a1", ["1"])])
+    with pytest.raises(ValueError, match="answerable"):
+        answer_score([ag("u1", None)], [ar("u1")])
+
+
+def test_all_answerable_refused_gives_zero_citation_hit_not_a_crash():
+    m = answer_score([ag("a1", ["1"]), ag("u1", None)], [ar("a1"), ar("u1")])
+    assert m["citation_hit"] == 0.0 and m["citation_precision"] == 0.0 and m["answerable_answered"] == 0.0
+
+
+def answer_setup(tmp_path, golden=WORKED_GOLDEN, results=WORKED_RESULTS):
+    write_jsonl(tmp_path / "answer_golden.jsonl", golden)
+    write_jsonl(tmp_path / "answers" / "results.jsonl", results)
+
+
+def test_answer_score_cli_gates_each_flag_and_writes_report(tmp_path, capsys):
+    answer_setup(tmp_path)
+    argv = ["answer-score", "--data-dir", str(tmp_path)]
+    assert main(argv) == 1  # defaults 0.85 / 0.85 / 0.80 all missed
+    report = json.loads((tmp_path / "evals" / "answer_report.json").read_text())
+    assert report["passed"] is False
+    assert report["failed"] == ["answerable_answered", "citation_hit", "unanswerable_refused"]
+    assert report["thresholds"] == {"answerable_answered": 0.85, "citation_hit": 0.85, "unanswerable_refused": 0.8}
+    assert report["answerable_answered"] == 0.75 and "FAIL" in capsys.readouterr().out
+    ok = ["--min-answered", "0.75", "--min-citation", "0.66", "--min-refused", "0.5"]  # exactly at the mark passes
+    assert main(argv + ok) == 0
+    assert json.loads((tmp_path / "evals" / "answer_report.json").read_text())["passed"] is True
+    marks = {"--min-answered": "0.75", "--min-citation": "0.66", "--min-refused": "0.5"}
+    for flag, val in (("--min-answered", "0.76"), ("--min-citation", "0.67"), ("--min-refused", "0.51")):
+        assert main(argv + [x for f, v in {**marks, flag: val}.items() for x in (f, v)]) == 1  # one flag alone fails it
+
+
+def test_answer_score_cli_bad_input_is_exit_2_and_writes_no_report(tmp_path, capsys):
+    assert main(["answer-score", "--data-dir", str(tmp_path)]) == 2  # nothing there
+    answer_setup(tmp_path, results=WORKED_RESULTS[:-1])  # u2 missing
+    assert main(["answer-score", "--data-dir", str(tmp_path)]) == 2
+    assert "u2" in capsys.readouterr().err
+    bad = dict(WORKED_RESULTS[0], refused=True)  # refused with citations: violates answer_response.v1
+    answer_setup(tmp_path, results=[bad, *WORKED_RESULTS[1:]])
+    assert main(["answer-score", "--data-dir", str(tmp_path)]) == 2
+    write_jsonl(tmp_path / "answer_golden.jsonl", [])
+    assert main(["answer-score", "--data-dir", str(tmp_path)]) == 2
+    assert not (tmp_path / "evals").exists()
+
+
+def test_answer_summary_has_numbers_and_ids_but_no_question_or_answer_text():
+    got = _answer_outputs(answer_score(WORKED_GOLDEN, WORKED_RESULTS))
+    assert got["miss_ids"] == ["a2", "a3", "u2"] and got["citation_hit"] == 0.6667
+    assert "synthetic" not in str(got) and "yes" not in str(got)
+    assert _answer_outputs(None) == {}
+
+
+def test_check_validates_answer_golden_when_present(tmp_path, capsys):
+    setup(tmp_path, [g("q1", ["1"])], [])
+    assert main(["check", "--data-dir", str(tmp_path)]) == 0  # file absent: fine
+    write_jsonl(tmp_path / "answer_golden.jsonl", [ag("a1", ["1"]), ag("u1", None)])
+    assert main(["check", "--data-dir", str(tmp_path)]) == 0
+    write_jsonl(tmp_path / "answer_golden.jsonl", [ag("a1", ["777"])])
+    assert main(["check", "--data-dir", str(tmp_path)]) == 1
+    assert "answer_golden: a1" in capsys.readouterr().out
+    write_jsonl(tmp_path / "answer_golden.jsonl", [{**ag("u1", None), "reference_answer": "x"}])
+    assert main(["check", "--data-dir", str(tmp_path)]) == 2  # contract violation
+
+
+def test_answer_golden_example_file_passes_the_contract():
+    from pathlib import Path
+    rows = load_jsonl(Path(__file__).parents[1] / "answer_golden.example.jsonl", "answer_golden.v1")
+    assert [r_["answerable"] for r_ in rows] == [True, False]
+    _check(rows[0], "answer_golden.v1")

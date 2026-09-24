@@ -1,0 +1,2 @@
+{"id": "a1", "question": "How do I rotate the staging database password?", "answerable": true, "expected_page_ids": ["123456"], "reference_answer": "Run the rotation job from the runbook, then restart the staging app.", "notes": "answerable: needs page ids and a reference answer"}
+{"id": "u1", "question": "What is the office wifi password in Berlin?", "answerable": false, "expected_page_ids": [], "notes": "unanswerable: empty expected_page_ids, no reference_answer"}
