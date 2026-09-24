@@ -40,6 +40,14 @@ by another pattern's already-redacted [REDACTED:...] text would swallow that mar
 redacted span. This is deliberate, not fixed: it is the same trade-off as the body capture eating
 ordinary prose in the same paragraph (over-redaction of already-safe text is harmless, since the
 error goes toward hiding more, not less).
+Added later (OCR fix 2): the sonarqube-token pattern also accepts screenshot-misread prefixes (sgp, 5qp,
+"_" read as space or hyphen or dropped), and a second labelled-secret pattern catches a value that sits
+alone on a later line than its label (label line, up to 2 blank lines, value). Its value must be 20-200
+chars with a lowercase, an uppercase and a digit, no space, "/" or ":", and fill its line; the value class
+excludes "[" and ":" so it can never match an existing marker and stays idempotent. Known gaps for these
+two: a next-line value with no lowercase, uppercase or digit class; a value containing a space, "/" or ":";
+a value more than 2 blank lines below the label; a value on the same line as OCR noise; hex characters
+OCR-mangled (0/o, 1/l) inside a Sonar token; "p" read as "9" (sq9_).
 """
 import hashlib
 import json
@@ -76,11 +84,19 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
         r"|M[I1l]{2}[A-Za-z0-9+/]{3}IBADANBgkqhkiG9w0BAQEFAAS)"  # PKCS#8 RSA
         r"(?:(?!\n[ \t\r]*\n)[\s\S]){0,8000}"
     )),
-    ("sonarqube-token", re.compile(r"\bsq[apu]_[0-9a-f]{20,}\b")),
+    # sq?_ + hex. Screenshot OCR turns "_" into a space/hyphen or drops it, and misreads q as g/9 and s as 5.
+    # The misread prefixes require a separator, so a bare hash that happens to start 59a... is left alone.
+    ("sonarqube-token", re.compile(r"\b(?:sq[apu][_ -]?|[s5][qg9][apu][_ -])[0-9a-f]{20,}\b")),
     ("github-token", re.compile(r"\bgh[oprsu]_[A-Za-z0-9]{30,}\b")),
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    # Label on one line, value alone on a later line (a UI dialog read by OCR: "Password (expires ...)", blank,
+    # value). Value must be 20-200 chars, contain lower+upper+digit, have no space, "/" or ":", and fill its line.
+    ("labelled-secret", re.compile(
+        r"(?:\b|_)(?i:password|passwd|pwd|secret|token|api[ _-]?key)\b[^\n]{0,60}\n(?:[ \t]*\n){0,2}[ \t]*"
+        r"((?=\S*[a-z])(?=\S*[A-Z])(?=\S*\d)[A-Za-z0-9+=_.!@#$%^&*~-]{20,200})(?=[ \t]*(?:\n|$))"
+    )),
     # label = value / label: value / DB_PASSWORD=.../ "password": "...". \b or a leading "_" so an
     # env-style prefix (DB_PASSWORD) still counts as a label boundary. Optional quote either side of
     # the separator for JSON/YAML. Value stops before whitespace, a quote or an angle bracket (so it

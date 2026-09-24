@@ -1,8 +1,11 @@
 import re
 
+import pytest
+
 from rag_common.redact import patterns_fingerprint, redact, redact_section
 
 # Values below are synthetic fakes, not real secrets, shaped to match each pattern.
+H = "deadbeef" * 5  # invented 40-hex
 
 
 def test_url_credentials_are_redacted_but_the_rest_of_the_url_survives():
@@ -26,9 +29,9 @@ def test_url_credentials_with_an_empty_username_is_still_redacted():
 
 
 def test_sonarqube_token_in_a_login_argument_is_redacted():
-    text = "mvn sonar:sonar -Dsonar.projectKey=AEMCommerce -Dsonar.login=sqp_7a0bb96882bb927fbbfc847efbfd7028cead546a"
+    text = f"mvn sonar:sonar -Dsonar.projectKey=demo-shop -Dsonar.login=sqp_{H}"
     clean, found = redact(text)
-    assert "sqp_7a0bb96882bb927fbbfc847efbfd7028cead546a" not in clean
+    assert f"sqp_{H}" not in clean
     assert "-Dsonar.login=[REDACTED:sonarqube-token]" in clean
     assert found == ["sonarqube-token"]
 
@@ -117,7 +120,7 @@ def test_two_secrets_side_by_side_are_both_redacted():
 
 
 def test_redaction_is_idempotent():
-    text = "-Dsonar.login=sqp_7a0bb96882bb927fbbfc847efbfd7028cead546a"
+    text = f"-Dsonar.login=sqp_{H}"
     once, _ = redact(text)
     twice, found_twice = redact(once)
     assert once == twice and found_twice == []
@@ -287,7 +290,7 @@ def test_base64_image_data_is_left_alone():
 
 
 def test_page_ids_and_ordinary_confluence_urls_are_left_alone():
-    text = "See https://abhishek1403.atlassian.net/wiki/spaces/WS1/pages/2424861/Jenkins+Pipeline"
+    text = "See https://demo-site.atlassian.net/wiki/spaces/DEMO/pages/1000001/Demo+Pipeline"
     clean, found = redact(text)
     assert clean == text and found == []
 
@@ -334,3 +337,44 @@ def test_patterns_fingerprint_changes_when_a_pattern_is_dropped(monkeypatch):
     monkeypatch.setattr(redact_module, "_PATTERNS", redact_module._PATTERNS[:-1])
     after = patterns_fingerprint()
     assert before != after
+
+
+@pytest.mark.parametrize("prefix", ["sqp_", "sgp ", "sgp_", "5qp_", "sqa-", "squ ", "sqp", "sgu-"])
+def test_sonarqube_token_ocr_prefix_variants_are_redacted(prefix):
+    clean, found = redact(f"-Dsonar.login={prefix}{H}")
+    assert clean == "-Dsonar.login=[REDACTED:sonarqube-token]" and found == ["sonarqube-token"]
+    assert redact(clean) == (clean, [])
+
+
+@pytest.mark.parametrize("text", ["commit 59a" + "deadbeef" * 4 + "dead", "sgp deadbeef", "sgp alone"])
+def test_sonarqube_misread_prefix_needs_a_separator_and_long_hex(text):
+    assert redact(text) == (text, [])
+
+
+def test_password_alone_on_a_later_line_is_redacted():
+    text = ("Repository Info\nUsername\n\ndemo-user-example-com\n\nPassword (expires 2/28/2099 11:59 PM)\n\n"
+            "Xq7Lm2Rp9Tz4Kw8Vn3Bc6Hd1Fg5Js0Ya\n\nSave it securely")
+    clean, found = redact(text)
+    assert clean == ("Repository Info\nUsername\n\ndemo-user-example-com\n\nPassword (expires 2/28/2099 11:59 PM)\n\n"
+                     "[REDACTED:labelled-secret]\n\nSave it securely")
+    assert found == ["labelled-secret"]
+    assert redact(clean) == (clean, [])
+
+
+@pytest.mark.parametrize("text", [
+    "Password reset\n\nSee https://example.com/reset/Ab12cd34Ef56gh78Ij90",
+    "Password policy\n\nMinimum length is 12 characters",
+    "Token\n\nabcdefghijklmnopqrstuvwxyz",
+    "Password\n\nChangeMe1",
+    "Secret Management\n\nAzureKeyVault2024Integration-Guide notes",
+])
+def test_next_line_secret_ignores_prose_urls_and_short_or_plain_values(text):
+    assert redact(text) == (text, [])
+
+
+@pytest.mark.parametrize("text", [
+    "API key\n\nABCDEFGHIJKLMNOPQRST1234",  # gap: no lowercase
+    "Password\n\n\n\n\nXq7Lm2Rp9Tz4Kw8Vn3Bc6Hd1",  # gap: more than 2 blank lines
+])
+def test_next_line_secret_documented_gaps_stay_unredacted(text):
+    assert redact(text) == (text, [])

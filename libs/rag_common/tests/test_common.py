@@ -115,7 +115,7 @@ def test_raw_attachment_contract_accepts_a_valid_record():
     check(RAW_ATTACHMENT, "raw_attachment.v1")
 
 
-@pytest.mark.parametrize("bad_id", ["2424877", "att../x", "att"])
+@pytest.mark.parametrize("bad_id", ["1000002", "att../x", "att"])
 def test_raw_attachment_rejects_a_bad_id(bad_id):
     with pytest.raises(ValidationError):
         check({**RAW_ATTACHMENT, "id": bad_id}, "raw_attachment.v1")
@@ -176,7 +176,7 @@ def test_extracted_attachment_rejects_a_bad_fingerprint():
 
 
 def test_chunk_contract_accepts_an_attachment_shaped_chunk_id():
-    check({**CHUNK, "chunk_id": "2424861:att2424877:0:0"}, "chunk.v1")
+    check({**CHUNK, "chunk_id": "1000001:att1000002:0:0"}, "chunk.v1")
 
 
 GOLDEN = {"id": "q1", "question": "what is the thing here", "expected_page_ids": ["1"]}
