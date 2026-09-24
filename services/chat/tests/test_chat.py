@@ -189,8 +189,15 @@ def test_dry_run_plan_and_absolute_data_dir(stack):
     r = stack("--dry-run", env={"DATA_DIR": "rel/data"})
     assert r.returncode == 0, r.stderr
     assert f"DATA_DIR={stack.root}/rel/data" in r.stdout  # relative DATA_DIR made absolute
-    for s in ("retrieve serve --mode hybrid --port 8001", "llm serve --port 8002", "answer serve --port 8003", "up -d"):
+    for s in ("retrieve serve --mode hybrid --port 8001", "llm serve --port 8002", "answer serve --port 8003",
+              "chat serve --port 8004", "[chat-ui]", "up -d"):
         assert s in r.stdout
+
+
+def test_dry_run_chat_ui_url_override_and_loopback_only(stack):
+    r = stack("--dry-run", env={"CHAT_UI_URL": "http://127.0.0.1:9123"})
+    assert "chat serve --port 9123  -> http://127.0.0.1:9123/health" in r.stdout
+    assert stack("--dry-run", env={"CHAT_UI_URL": "http://0.0.0.0:8004"}).returncode == 64
 
 
 def test_dry_run_min_score_selects_rerank_and_absolute_kept(stack):
@@ -274,7 +281,7 @@ def fakestack(stack, tmp_path):
         (bin_ / name).write_text(body); (bin_ / name).chmod(0o755)
     env = {"PATH": f"{bin_}:/usr/bin:/bin", "MARK": str(mark), "DATA_DIR": str(tmp_path / "d"),
            "RETRIEVE_URL": "http://127.0.0.1:18001", "LLM_URL": "http://127.0.0.1:18002",
-           "ANSWER_URL": "http://127.0.0.1:18003", "WAIT_SECS": "10"}
+           "ANSWER_URL": "http://127.0.0.1:18003", "CHAT_UI_URL": "http://127.0.0.1:18004", "WAIT_SECS": "10"}
     return env, mark
 
 
@@ -305,6 +312,25 @@ def test_stop_from_second_shell_ends_the_start_process(stack, fakestack):
     finally:
         if p.poll() is None:
             p.kill()
+
+
+def test_stop_kills_chat_ui_and_ready_line_prints_its_url(stack, fakestack):
+    env, mark = fakestack
+    p = _start(stack, env)
+    try:
+        assert "chat UI: http://127.0.0.1:18004" in _wait_ready(p)
+        assert (mark / "up.18004").exists()
+        stack("stop", env={"PATH": env["PATH"], "DATA_DIR": env["DATA_DIR"], "MARK": env["MARK"]})
+        p.wait(timeout=10)
+        assert not (mark / "up.18004").exists()  # the fake's TERM trap removes its marker
+    finally:
+        if p.poll() is None:
+            p.kill()
+
+
+def test_missing_chat_ui_url_uses_default_port(stack):
+    r = stack("--dry-run")
+    assert "http://127.0.0.1:8004/health" in r.stdout
 
 
 def test_stop_kills_retrieve_shaped_command_and_its_child(stack, fakestack):

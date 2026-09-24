@@ -1,4 +1,5 @@
-"""chat: CLI over services/answer. `chat ask "q"` asks once; `chat` alone is a loop (blank line or Ctrl-D exits).
+"""chat: CLI over services/answer. `chat ask "q"` asks once; `chat` alone is a loop (blank line or Ctrl-D exits);
+`chat serve --port N` is the local web UI (chat.web).
 Question and answer text are printed only, never logged or written to disk."""
 import argparse
 import os
@@ -10,6 +11,8 @@ from jsonschema import ValidationError
 from rag_common import check
 from rag_common.http import UpstreamError, post_json
 
+# answer's worst case is 60 s retrieve + 120 s llm; both the CLI and the web UI wait a little longer than that
+ANSWER_TIMEOUT_S = 190
 REFUSAL = "I can't answer that from the indexed pages."
 REASONS = {
     "weak_retrieval": "no page matched the question well enough",
@@ -30,6 +33,15 @@ def request_body(question: str, user_ref: str) -> dict:
     return {"schema_version": 1, "user_ref": user_ref, "question": question}
 
 
+def user_ref_ok(user_ref: str) -> bool:
+    """user_ref is opaque and never an email: checked against the contract before any request."""
+    try:
+        check(request_body("x", user_ref), "answer_request.v1")
+    except ValidationError:
+        return False
+    return True
+
+
 def render(resp: dict) -> str:
     if resp["refused"]:
         return clean(f"{REFUSAL}\nReason: {REASONS.get(resp['refusal_reason'], resp['refusal_reason'])}.")
@@ -43,7 +55,7 @@ def render(resp: dict) -> str:
 def ask(question: str, url: str, user_ref: str, client=None) -> str:
     """Returns the text to print. Raises UpstreamError / ValueError (caller maps to a friendly message)."""
     resp = post_json(url.rstrip("/") + "/answer", request_body(question, user_ref),
-                     "answer_request.v1", "answer_response.v1", client=client, timeout=120)
+                     "answer_request.v1", "answer_response.v1", client=client, timeout=ANSWER_TIMEOUT_S)
     return render(resp)
 
 
@@ -60,6 +72,13 @@ def _run_one(question: str, url: str, user_ref: str, client=None) -> int:
     return 2
 
 
+def port_number(v: str) -> int:
+    n = int(v)
+    if not 0 <= n <= 65535:
+        raise argparse.ArgumentTypeError("must be 0-65535")
+    return n
+
+
 def main(argv: list[str] | None = None, client=None) -> int:
     try:
         return _main(argv, client)
@@ -70,16 +89,20 @@ def main(argv: list[str] | None = None, client=None) -> int:
 
 def _main(argv: list[str] | None, client) -> int:
     ap = argparse.ArgumentParser(prog="chat")
-    ap.add_argument("command", nargs="?", choices=("ask",))
+    ap.add_argument("command", nargs="?", choices=("ask", "serve"))
     ap.add_argument("question", nargs="?")
+    ap.add_argument("--port", type=port_number, default=8004, help="serve: port on 127.0.0.1 (never another host)")
     a = ap.parse_args(argv)
     url = os.environ.get("ANSWER_URL", "http://127.0.0.1:8003")
     user_ref = os.environ.get("CHAT_USER_REF") or "local"
-    try:  # user_ref is opaque and never an email: fail before any request
-        check(request_body("x", user_ref), "answer_request.v1")
-    except ValidationError:
+    if not user_ref_ok(user_ref):
         print("chat: CHAT_USER_REF must be an opaque id (letters, digits, . _ -, max 64), not an email", file=sys.stderr)
         return 2
+    if a.command == "serve":
+        if a.question:
+            ap.error("serve takes no question")
+        from chat.web import run  # lazy: the CLI paths do not need the web module
+        return run(a.port, url, user_ref, os.environ.get("CONFLUENCE_BASE_URL", ""))
     if a.command == "ask":
         if not a.question or not a.question.strip():
             ap.error("ask needs a question")
