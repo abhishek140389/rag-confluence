@@ -18,32 +18,48 @@ A RAG system over Confluence Cloud pages. Ask questions in a browser or terminal
 
 The pipeline has two paths: ingest-time (build the index once) and online (answer questions).
 
-```
-Ingest time (one-time setup):
-  Confluence Cloud
-         |
-         v
-    ingest  (download pages and attachments)
-      /  \
-     v    v
-  parse  extract  (pages/attachments to markdown, redact secrets)
-     \    /
-      v  v
-    chunk  (split into overlapping chunks)
-      |
-      v
-    embed  (vectorize chunks -> pgvector table)
+### Ingest-time flow
 
-Online (answer a question):
-  Chat UI / CLI
-     |
-     v
-  answer  (retrieve top chunks, ask LLM, cite sources)
-     |
-     +----> retrieve  (vector + keyword search from pgvector)
-     |
-     +----> llm  (AWS Bedrock, Claude Haiku, EU-guarded)
+```mermaid
+flowchart LR
+    A["Confluence Cloud"] -->|"REST API"| B["ingest"]
+    B -->|raw_page.v1| C["parse"]
+    B -->|raw_attachment.v1| D["extract"]
+    C -->|parsed_page.v1| E["chunk"]
+    D -->|extracted_attachment.v2| E
+    E -->|chunk.v1| F["embed"]
+    F -->|vectors| G["pgvector"]
 ```
+
+Download pages and attachments from Confluence, parse to markdown and redact secrets, split into overlapping chunks, vectorize with sentence-transformers, and store in pgvector with keyword index.
+
+### Online query flow
+
+```mermaid
+sequenceDiagram
+    participant U as Browser<br/>or CLI
+    participant C as chat<br/>:8004
+    participant A as answer<br/>:8003
+    participant R as retrieve<br/>:8001
+    participant L as llm<br/>:8002
+    participant B as AWS<br/>Bedrock
+    U->>C: ask question
+    C->>A: POST /answer<br/>answer_request.v1
+    A->>R: POST /search<br/>search_request.v1
+    R-->>A: search_response.v1<br/>ranked chunks
+    alt weak retrieval or min score below threshold
+        A-->>C: answer_response.v1<br/>refused
+    else chunks found
+        A->>L: POST /complete<br/>llm_request.v1
+        L->>B: InvokeModel
+        B-->>L: response
+        L-->>A: llm_response.v1
+        A-->>C: answer_response.v1<br/>answer with citations, or refused<br/>(model_declined or no_citation)
+    end
+    C-->>U: render
+```
+
+The chat UI (or CLI) sends the question to answer. Answer asks retrieve for ranked chunks and refuses right away if they are weak. Otherwise it sends the chunks to the LLM through Bedrock, checks the reply, and returns an answer with citations, or a refusal with a reason. The web UI reaches chat through its own `POST /api/ask` route.
 
 **Pipeline stages (one service per box):**
 - `ingest`: Confluence Cloud REST v2 API → pages and attachments
