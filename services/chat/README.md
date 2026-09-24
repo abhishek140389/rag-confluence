@@ -1,0 +1,35 @@
+# chat
+CLI and web UI for the answer service. Single-turn, nothing stored locally.
+
+## CLI
+`python -m chat ask "question"` prints the answer and the pages it cites, or says plainly that it cannot answer.
+`python -m chat` (no args) is an interactive read-eval loop; blank line or Ctrl-D exits.
+
+POSTs answer_request.v1 to `ANSWER_URL` (default http://127.0.0.1:8003) with `user_ref = CHAT_USER_REF` (env var, default `local`). `CHAT_USER_REF` must be an opaque identifier (letters, digits, `-`, `.`, `_`), not an email — if you pass an email, the request is rejected before any network call, with a clear message.
+
+On answer: prints the answer, then `Sources:` with one line per unique page: `[1][3] title - url` (all marker numbers for that page, deduplicated pages in first-appearance order).
+On refusal: prints a fixed plain message plus the plain-language reason (no Sources block).
+On upstream error (HTTP >=300 from answer): prints `answer service unavailable at <url> (<code>, HTTP <n>)` to stderr, exit 2.
+On contract breach: prints `chat: bad request or response: ...` to stderr, exit 2.
+
+## Web UI
+`python -m chat serve --port 8004` (or included in `bash scripts/local_stack.sh start`, which starts it as the fourth service) serves a one-page web UI on 127.0.0.1 only. GET / serves index.html, which loads `/app.js` and `/app.css` (a fixed allowlist of three files, CSP `script-src 'self'` forbids inline). POST /api/ask accepts JSON `{schema_version: 1, user_ref: string, question: string}`, returns JSON `{schema_version: 1, request_id: string, answer: string, refused: bool, refusal_reason?: string, citations?: [{n: int, title: string, url: string, page_id: string}]}`. GET /health returns 200.
+
+No login, no history, nothing stored. Set `CONFLUENCE_BASE_URL` (e.g., https://wiki.example.test) so source titles become links; without it, URLs are shown as plain text. Wait limit is 190 seconds (fixed: answer's worst case is 60 s retrieve + 120 s llm + margin).
+
+**Security (loopback-only, no login, so only localhost can reach):**
+- Host header check: blocks DNS rebinding attacks (only 127.0.0.1 and localhost allowed).
+- JSON-only POST: Content-Type must be application/json.
+- Same-origin Origin check: origin must match the Host header (blocks cross-site requests).
+- Strict Content-Security-Policy: blocks inline scripts and external loads (data: and javascript: URLs rejected).
+- Page built with textContent only: no HTML parsing of model output, so tags render as inert text.
+- Links only to the Confluence host: citation URLs are checked and only linked if they point at the configured wiki (absolute URL enforcement).
+- Logs carry ids and status only: no question or answer text.
+
+Env: `ANSWER_URL` (default http://127.0.0.1:8003), `CHAT_USER_REF` (default `local`), `CONFLUENCE_BASE_URL` (optional, e.g. https://wiki.example.test).
+
+Run web: `uv run --package rag-chat python -m chat serve --port 8004` (requires answer service running). Manual smoke test: `curl -X POST -H "Content-Type: application/json" -d '{"schema_version":1,"user_ref":"local","question":"help"}' http://127.0.0.1:8004/api/ask` (web server must be running).
+
+Test: `cd services/chat && uv run pytest` (web and CLI mocked answer service, no network).
+
+Known limits: page layout, dark mode and focus behaviour are string-tested or read-checked only; there is no browser test. Links to sources always new-tab (prevents accidental back to chat). No markdown rendering in answer text (safety: model text is never parsed). No way to report an answer as wrong or incomplete (future feature).
