@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "error",
+  "description": "Body of every non-2xx response from search, llm and answer services. message never echoes the request body. version=1",
+  "type": "object",
+  "required": ["schema_version", "code", "message"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"},
+    "code": {"enum": ["invalid_request", "upstream_throttled", "upstream_unavailable", "upstream_denied", "upstream_error", "internal"]},
+    "message": {"type": "string", "minLength": 1}
+  }
+}

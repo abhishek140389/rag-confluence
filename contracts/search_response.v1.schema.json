@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "search_response",
+  "description": "retrieve serve -> answer. Hits are ranked best first. text is the chunk text without the embedded heading prefix. Every hit carries url and title so it can always be cited. version=1",
+  "type": "object",
+  "required": ["schema_version", "request_id", "mode", "hits"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"},
+    "mode": {"enum": ["vector", "keyword", "hybrid", "hybrid+rerank"]},
+    "hits": {"type": "array", "items": {
+      "type": "object",
+      "required": ["chunk_id", "page_id", "score", "title", "url", "heading_path", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "chunk_id": {"type": "string", "minLength": 1},
+        "page_id": {"type": "string", "pattern": "^[0-9]+(?![\\s\\S])"},
+        "score": {"type": "number"},
+        "title": {"type": "string", "minLength": 1},
+        "url": {"type": "string", "minLength": 1},
+        "heading_path": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "text": {"type": "string", "minLength": 1}
+      }
+    }}
+  }
+}

@@ -1383,12 +1383,14 @@ name = "rag-common"
 version = "0.1.0"
 source = { editable = "../../libs/rag_common" }
 dependencies = [
+    { name = "httpx" },
     { name = "jsonschema" },
     { name = "langsmith" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.27" },
     { name = "jsonschema", specifier = ">=4.22" },
     { name = "langsmith", specifier = ">=0.13" },
 ]

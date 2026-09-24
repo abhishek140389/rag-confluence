@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "answer_golden",
+  "description": "evals input for answer-score. One question per line in data/answer_golden.jsonl (no schema_version: the version is the file name). Answerable items need expected_page_ids and a reference_answer; unanswerable ones have neither. version=1",
+  "type": "object",
+  "required": ["id", "question", "answerable", "expected_page_ids"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"},
+    "question": {"type": "string", "minLength": 5},
+    "answerable": {"type": "boolean"},
+    "expected_page_ids": {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+(?![\\s\\S])"}, "uniqueItems": true},
+    "reference_answer": {"type": "string"},
+    "notes": {"type": "string"}
+  },
+  "allOf": [
+    {"if": {"properties": {"answerable": {"const": true}}, "required": ["answerable"]},
+     "then": {"required": ["reference_answer"], "properties": {"expected_page_ids": {"minItems": 1}}},
+     "else": {"not": {"required": ["reference_answer"]}, "properties": {"expected_page_ids": {"maxItems": 0}}}}
+  ]
+}
