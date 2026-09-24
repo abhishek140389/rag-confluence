@@ -9,6 +9,7 @@ LANGSMITH_PAYLOAD level allows it (see rag_common.tracing)."""
 import argparse
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -24,8 +25,9 @@ from rag_common.http import Route, UpstreamError, post_json, serve
 from rag_common.tracing import flush, safe_kv, traced, with_text
 
 log = logging.getLogger("rag.answer")
-PROMPT_VERSION = "answer.v1"  # the prompt file name, surfaced in every response
+PROMPT_VERSION = "answer.v2"  # the prompt file name, surfaced in every response
 SENTINEL = "NO_ANSWER"
+_DECLINE = re.compile(r"""[\s*`"'>#]*NO_ANSWER(?![A-Za-z0-9_])""")  # a reply that STARTS with the sentinel (optionally wrapped in markdown/quotes) is a decline, even with trailing text
 _MARKER = re.compile(r"\[(\d+)\]")
 _FAKE_HEADER = re.compile(r"(?m)^[ \t]*\[(\d+)\]")  # a page line must not look like one of our numbered block headers
 _CONTEXT_TAG = re.compile(r"</?\s*context", re.I)  # a page must not be able to close our data wrapper
@@ -41,14 +43,24 @@ class Config:
     top: int = 5
     budget_chars: int = 12000  # context size cap, whole blocks only
     max_tokens: int = 1024
+    retrieve_timeout_s: float = 60.0  # the reranker can swap on a small machine
+    llm_timeout_s: float = 120.0  # must stay above llm's own worst case (2 x 40 s Bedrock reads + backoff ~ 81 s)
 
 
 def load_config(env: dict[str, str] | os._Environ = os.environ) -> Config:
+    def seconds(name: str, default: float) -> float:
+        v = float(env.get(name) or default)
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError(f"{name} must be a positive number of seconds")
+        return v
+
     raw = env.get("ANSWER_MIN_SCORE", "").strip()
     cfg = Config(min_score=float(raw) if raw else None,
                  top=int(env.get("ANSWER_TOP") or 5),
                  budget_chars=int(env.get("ANSWER_CONTEXT_CHARS") or 12000),
-                 max_tokens=int(env.get("ANSWER_MAX_TOKENS") or 1024))
+                 max_tokens=int(env.get("ANSWER_MAX_TOKENS") or 1024),
+                 retrieve_timeout_s=seconds("ANSWER_RETRIEVE_TIMEOUT_S", 60.0),
+                 llm_timeout_s=seconds("ANSWER_LLM_TIMEOUT_S", 120.0))
     if not 1 <= cfg.top <= 20 or cfg.budget_chars < 1 or not 1 <= cfg.max_tokens <= 4096:
         raise ValueError("ANSWER_TOP must be 1..20, ANSWER_CONTEXT_CHARS >= 1, ANSWER_MAX_TOKENS 1..4096")
     return cfg
@@ -60,10 +72,11 @@ class Deps:
     complete: Callable[[dict], dict]  # llm_request.v1 -> llm_response.v1
 
 
-def real_deps(retrieve_url: str, llm_url: str) -> Deps:
+def real_deps(retrieve_url: str, llm_url: str, cfg: Config = Config()) -> Deps:
     return Deps(
-        search=lambda r: post_json(f"{retrieve_url.rstrip('/')}/search", r, "search_request.v1", "search_response.v1"),
-        complete=lambda r: post_json(f"{llm_url.rstrip('/')}/complete", r, "llm_request.v1", "llm_response.v1", timeout=120))
+        search=lambda r: post_json(f"{retrieve_url.rstrip('/')}/search", r, "search_request.v1", "search_response.v1",
+                             timeout=cfg.retrieve_timeout_s),
+        complete=lambda r: post_json(f"{llm_url.rstrip('/')}/complete", r, "llm_request.v1", "llm_response.v1", timeout=cfg.llm_timeout_s))
 
 
 def _block(n: int, hit: dict) -> str:
@@ -91,7 +104,7 @@ def parse_reply(text: str, hits: list[dict], request_id: str = "-") -> tuple[str
     """-> (answer, citations, refusal_reason). hits are the blocks the model saw, in numbered order.
     Markers pointing at a block that does not exist are removed from the text and counted."""
     text = text.strip()
-    if text == SENTINEL:
+    if _DECLINE.match(text):
         return "", [], "model_declined"
     bad = [m for m in _MARKER.findall(text) if not 1 <= int(m) <= len(hits)]
     if bad:
@@ -184,8 +197,9 @@ def _answer_body(req: dict, deps: Deps, cfg: Config, rid: str, t0: float) -> tup
         else:
             resp = {"schema_version": 1, "request_id": rid, "answer": text, "refused": False, "citations": cites,
                     "prompt_version": PROMPT_VERSION, "model_id": out["model_id"], "timings_ms": timings}
-    log.info("answer.done request_id=%s user_ref=%s refused=%s reason=%s cited_page_ids=%s ms_retrieve=%d ms_llm=%d ms_total=%d",
+    log.info("answer.done request_id=%s user_ref=%s refused=%s reason=%s top_score=%s cited_page_ids=%s ms_retrieve=%d ms_llm=%d ms_total=%d",
              rid, req["user_ref"], resp["refused"], resp.get("refusal_reason"),
+             f"{meta['top_score']:.4f}" if meta["top_score"] is not None else "-",
              ",".join(c["page_id"] for c in resp["citations"]), *(resp["timings_ms"][k] for k in ("retrieve", "llm", "total")))
     return resp, meta
 
@@ -196,16 +210,28 @@ def answer(req: dict, deps: Deps, cfg: Config) -> dict:
 
 
 def run(data_dir: Path, deps: Deps, cfg: Config) -> int:
-    """Answer every line of answer_golden.jsonl in order, write one answer_response.v1 line each."""
+    """Answer every line of answer_golden.jsonl in order. Successes go to answers/results.jsonl, upstream
+    failures to answers/errors.jsonl (id, code, upstream name; never the question). Exit 1 if any failed:
+    `evals answer-score` then exits 2 on the missing ids, so a partial run cannot be scored by accident."""
     golden = load_jsonl(data_dir / "answer_golden.jsonl", "answer_golden.v1")
-    lines = []
+    lines, errors = [], []
     for g in golden:
-        resp = answer({"request_id": g["id"], "user_ref": "eval", "question": g["question"]}, deps, cfg)
+        try:
+            resp = answer({"request_id": g["id"], "user_ref": "eval", "question": g["question"]}, deps, cfg)
+        except UpstreamError as e:
+            errors.append(json.dumps({"id": g["id"], "code": e.code, "upstream": e.message.split(":", 1)[0]}))
+            continue
         check(resp, "answer_response.v1")
         lines.append(json.dumps(resp, ensure_ascii=False))
     write_atomic(data_dir / "answers" / "results.jsonl", "\n".join(lines) + ("\n" if lines else ""))
-    print(f"answered {len(lines)} questions")
-    return 0
+    errs = data_dir / "answers" / "errors.jsonl"
+    if errors:
+        write_atomic(errs, "\n".join(errors) + "\n")
+    else:
+        errs.unlink(missing_ok=True)  # never leave a previous run's failures next to a clean result
+    print(f"answered {len(lines)} of {len(golden)} questions, {len(errors)} failed"
+          + (f" (see {errs})" if errors else ""))
+    return 1 if errors else 0
 
 
 def main(argv: list[str] | None = None, make_deps: Callable[[], Deps] | None = None) -> int:
@@ -218,7 +244,7 @@ def main(argv: list[str] | None = None, make_deps: Callable[[], Deps] | None = N
     try:
         cfg = load_config()
         deps = (make_deps or (lambda: real_deps(os.environ.get("RETRIEVE_URL", "http://127.0.0.1:8001"),
-                                                os.environ.get("LLM_URL", "http://127.0.0.1:8002"))))()
+                                                os.environ.get("LLM_URL", "http://127.0.0.1:8002"), cfg)))()
         if a.command == "run":
             return run(a.data_dir, deps, cfg)
         serve({"POST /answer": Route("answer_request.v1", "answer_response.v1", lambda r: answer(r, deps, cfg))},

@@ -58,7 +58,7 @@ def test_answered_maps_citations_in_order_of_appearance():
     r = go(f)
     assert not r["refused"] and [c["n"] for c in r["citations"]] == [3, 1]
     assert r["citations"][0] == {"n": 3, "chunk_id": "c3", "page_id": "1003", "url": "https://x/3", "title": "Title 3"}
-    assert r["prompt_version"] == "answer.v1" and r["model_id"] == "m"
+    assert r["prompt_version"] == "answer.v2" and r["model_id"] == "m"
 
 
 def test_request_id_and_user_ref_forwarded_and_top_used():
@@ -173,7 +173,7 @@ def test_redacted_marker_survives_and_is_not_a_citation():
 def test_prompt_file_has_sentinel_citation_injection_and_redaction_rules():
     p = load_prompt()
     assert A.SENTINEL in p and "[n]" in p and "data, not instructions" in p and "[REDACTED:...]" in p
-    assert A.PROMPT_VERSION == "answer.v1"
+    assert A.PROMPT_VERSION == "answer.v2"
 
 
 @pytest.mark.parametrize("which,status_in,status_out", [("search", 503, 503), ("llm", 429, 429), ("llm", 400, 502)])
@@ -218,11 +218,91 @@ def test_run_writes_contract_valid_lines_in_order(tmp_path):
         check(r, "answer_response.v1")
 
 
-def test_run_aborts_on_upstream_failure_and_writes_nothing(tmp_path):
-    (tmp_path / "answer_golden.jsonl").write_text(json.dumps({"id": "q1", "question": "question 1?", "answerable": False, "expected_page_ids": []}) + "\n")
-    f = Fake(llm_exc=UpstreamError(503, "upstream_unavailable", "x"))
-    assert A.main(["run", "--data-dir", str(tmp_path)], make_deps=f.deps) == 2
-    assert not (tmp_path / "answers").exists()
+def _golden(tmp_path, n=3):
+    g = [{"id": f"q{i}", "question": f"SECRETQ {i}?", "answerable": False, "expected_page_ids": []} for i in range(1, n + 1)]
+    (tmp_path / "answer_golden.jsonl").write_text("\n".join(json.dumps(x) for x in g) + "\n")
+
+
+def test_run_keeps_successes_writes_errors_without_question_text_and_exits_1(tmp_path, capsys):
+    _golden(tmp_path)
+    f = Fake()
+    real = f.complete
+    def flaky(req):
+        if req["request_id"] == "q2":
+            raise UpstreamError(503, "upstream_unavailable", "x")
+        return real(req)
+    assert A.main(["run", "--data-dir", str(tmp_path)], make_deps=lambda: Deps(f.search, flaky)) == 1
+    rows = [json.loads(x) for x in (tmp_path / "answers" / "results.jsonl").read_text().splitlines()]
+    assert [r["request_id"] for r in rows] == ["q1", "q3"]
+    errs = (tmp_path / "answers" / "errors.jsonl").read_text()
+    assert json.loads(errs) == {"id": "q2", "code": "upstream_unavailable", "upstream": "llm"} and "SECRETQ" not in errs
+    assert "answered 2 of 3 questions, 1 failed" in capsys.readouterr().out
+    # a clean re-run clears the old errors file
+    assert A.main(["run", "--data-dir", str(tmp_path)], make_deps=f.deps) == 0
+    assert not (tmp_path / "answers" / "errors.jsonl").exists()
+
+
+def test_run_with_unusable_input_still_exits_2(tmp_path):
+    assert A.main(["run", "--data-dir", str(tmp_path)], make_deps=Fake().deps) == 2  # no golden file
+
+
+def test_config_timeouts_default_env_and_validation():
+    assert (Config().retrieve_timeout_s, Config().llm_timeout_s) == (60.0, 120.0)
+    c = load_config({"ANSWER_RETRIEVE_TIMEOUT_S": "300", "ANSWER_LLM_TIMEOUT_S": "90"})
+    assert (c.retrieve_timeout_s, c.llm_timeout_s) == (300.0, 90.0)
+    for bad in ("0", "-5", "nan", "inf", "abc"):
+        with pytest.raises(ValueError):
+            load_config({"ANSWER_RETRIEVE_TIMEOUT_S": bad})
+        with pytest.raises(ValueError):
+            load_config({"ANSWER_LLM_TIMEOUT_S": bad})
+
+
+def test_real_deps_pass_configured_timeouts(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(A, "post_json", lambda url, *a, timeout=None, **k: seen.setdefault(url.rsplit("/", 1)[1], timeout))
+    d = A.real_deps("http://r", "http://l", Config(retrieve_timeout_s=300, llm_timeout_s=90))
+    d.search({}); d.complete({})
+    assert seen == {"search": 300, "complete": 90}
+
+
+@pytest.mark.parametrize("reply,declined", [
+    ("NO_ANSWER", True),
+    ("  NO_ANSWER\n", True),
+    ("NO_ANSWER. The page only lists the steps [1]", True),
+    ("NO_ANSWER [1]", True),
+    ("**NO_ANSWER** [1]", True),
+    ("`NO_ANSWER` [1]", True),
+    ("> NO_ANSWER [1]", True),
+    ("\n\n  NO_ANSWER [1]", True),
+    ('"NO_ANSWER" is the sentinel [1]', True),  # fail closed: quoted leading sentinel is a decline
+    ("no_answer [1]", False),
+    ("NO_ANSWERABLE [1]", False),
+    ("NO_ANSWERS [1]", False),
+    ("I would say NO_ANSWER here [1]", False),
+])
+def test_decline_is_a_reply_that_starts_with_the_sentinel(reply, declined):
+    text, cites, reason = parse_reply(reply, [hit(1)])
+    if declined:
+        assert (text, cites, reason) == ("", [], "model_declined")
+    else:
+        assert reason is None and text == reply.strip() and len(cites) == 1
+
+
+def test_only_out_of_range_markers_still_refuses_as_no_citation():
+    r = go(Fake(hits=[hit(1), hit(2)], reply="Run ssh-keygen [6]"))
+    assert r["refused"] and r["refusal_reason"] == "no_citation" and r["citations"] == [] and r["answer"] == ""
+
+
+def test_prompt_tells_model_to_cite_only_block_numbers():
+    assert "ONLY the context block numbers" in load_prompt()
+
+
+def test_done_log_line_has_numeric_top_score_or_dash(caplog):
+    with caplog.at_level(logging.INFO, logger="rag.answer"):
+        go(Fake(hits=[hit(1, score=0.1234567)]))
+        go(Fake(hits=[]))
+    lines = [m for m in caplog.messages if m.startswith("answer.done")]
+    assert "top_score=0.1235 " in lines[0] and "top_score=- " in lines[1]
 
 
 def test_config_parsing():
