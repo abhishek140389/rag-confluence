@@ -71,12 +71,21 @@ owner_alive() {  # the start process is alive AND still this script (PIDs get re
   local o; o="$(head -n1 "$PIDS" 2>/dev/null || true)"
   alive "$o" && [[ "$(cmd_of "$o")" == *local_stack.sh* ]]
 }
-kill_children() {  # lines 2+ are "pid port"; only kill a PID whose command is still `serve --port <port>`
+is_ours() {  # the PID is still a `... serve ... --port <port>` command (retrieve has `--mode M` between the two)
+  local c; c="$(cmd_of "$1")"
+  [[ "$c" == *" serve "* && "$c" == *"--port $2" ]]
+}
+kill_tree() {  # children first (`uv run` leaves its python child running when uv alone is killed), then the parent
+  local k
+  for k in $(pgrep -P "$1" 2>/dev/null || true); do kill_tree "$k"; done
+  kill "$1" 2>/dev/null || true
+}
+kill_children() {  # lines 2+ are "pid port"; only kill a PID whose command is still a serve on <port>
   local pid port
   [[ -f "$PIDS" ]] || return 0
   while read -r pid port; do
     [[ "$pid" =~ ^[0-9]+$ && -n "${port:-}" ]] || continue
-    [[ "$(cmd_of "$pid")" == *"serve --port $port"* ]] && kill "$pid" 2>/dev/null || true
+    if is_ours "$pid" "$port"; then kill_tree "$pid"; fi
   done < <(tail -n +2 "$PIDS")
   return 0
 }

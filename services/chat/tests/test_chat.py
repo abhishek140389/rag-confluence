@@ -256,7 +256,9 @@ FAKE_UV = """#!/bin/bash
 # fake `uv run ... serve --port N`: marks the port healthy, then idles (dies after 3s if FAKE_DIE matches the port)
 port="${@: -1}"; touch "$MARK/up.$port"
 if [[ "${FAKE_DIE:-}" == "$port" ]]; then sleep 3; rm -f "$MARK/up.$port"; exit 3; fi
-sleep 300 & c=$!; trap 'kill $c; rm -f "$MARK/up.$port"; exit 0' TERM; wait
+sleep 300 & c=$!; echo $c > "$MARK/child.$port"
+[[ -n "${FAKE_ORPHAN:-}" ]] && { trap 'rm -f "$MARK/up.$port"; exit 0' TERM; wait; }  # like real uv: dies alone, child lives on
+trap 'kill $c; rm -f "$MARK/up.$port"; exit 0' TERM; wait
 """
 FAKE_CURL = """#!/bin/bash
 url="${@: -1}"; port="${url##*:}"; port="${port%%/*}"
@@ -303,6 +305,46 @@ def test_stop_from_second_shell_ends_the_start_process(stack, fakestack):
     finally:
         if p.poll() is None:
             p.kill()
+
+
+def test_stop_kills_retrieve_shaped_command_and_its_child(stack, fakestack):
+    env, mark = fakestack
+    p = _start(stack, {**env, "FAKE_ORPHAN": "1"})
+    try:
+        _wait_ready(p)
+        child = int((mark / "child.18001").read_text())
+        r = stack("stop", env={"PATH": env["PATH"], "DATA_DIR": env["DATA_DIR"], "MARK": env["MARK"]})
+        assert "stack stopped" in r.stdout
+        p.wait(timeout=10)
+        import os, time
+        for _ in range(30):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(child, 9)
+            raise AssertionError("child of the uv wrapper survived stop")
+    finally:
+        if p.poll() is None:
+            p.kill()
+
+
+def test_kill_children_matches_retrieve_command_line(stack, tmp_path):
+    """Direct check of the verification: `serve --mode M --port N` is ours, an unrelated command is not."""
+    d = tmp_path / "d"; (d / "logs").mkdir(parents=True)
+    mine = subprocess.Popen(["python3", "-c", "import time; time.sleep(60)", "serve", "--mode", "hybrid", "--port", "18001"])
+    other = subprocess.Popen(["sleep", "61"])
+    try:
+        import time; time.sleep(0.3)
+        (d / "logs" / "stack.pids").write_text(f"999999\n{mine.pid} 18001\n{other.pid} 18001\n")
+        stack("stop", env={"DATA_DIR": str(d)})
+        assert mine.wait(timeout=5) is not None and other.poll() is None
+    finally:
+        other.kill(); other.wait()
+        if mine.poll() is None:
+            mine.kill()
 
 
 def test_sigint_exits_130_and_removes_pid_file(stack, fakestack):
