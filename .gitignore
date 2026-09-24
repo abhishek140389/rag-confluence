@@ -6,3 +6,4 @@ __pycache__/
 data/
 *.md
 !/README.md
+!/services/*/README.md
