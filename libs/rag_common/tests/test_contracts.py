@@ -1,0 +1,165 @@
+"""Example validation for the 8 answer-stage contracts: one valid record passes, each named negative fails,
+and additionalProperties:false is enforced at every object level."""
+import copy
+
+import pytest
+from jsonschema import ValidationError
+
+from rag_common import check
+
+HIT = {"chunk_id": "1:0:0", "page_id": "1", "score": 0.5, "title": "T", "url": "https://x/1",
+       "heading_path": ["T"], "text": "body"}
+CITE = {"n": 1, "chunk_id": "1:0:0", "page_id": "1", "url": "https://x/1", "title": "T"}
+TIMINGS = {"retrieve": 1, "llm": 2, "total": 3}
+ANSWERED = {"schema_version": 1, "request_id": "q1", "answer": "Do X [1].", "refused": False, "citations": [CITE],
+            "prompt_version": "answer.v1", "model_id": "eu.m", "timings_ms": TIMINGS}
+REFUSED = {"schema_version": 1, "request_id": "q1", "answer": "No.", "refused": True, "refusal_reason": "weak_retrieval",
+           "citations": [], "prompt_version": "answer.v1", "timings_ms": TIMINGS}
+GOOD = {
+    "search_request.v1": {"schema_version": 1, "user_ref": "local", "question": "q?", "top": 5},
+    "search_response.v1": {"schema_version": 1, "request_id": "r", "mode": "hybrid+rerank", "hits": [HIT]},
+    "llm_request.v1": {"schema_version": 1, "user_ref": "local", "purpose": "answer", "system": "s",
+                       "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100, "temperature": 0},
+    "llm_response.v1": {"schema_version": 1, "request_id": "r", "text": "ok", "model_id": "eu.m",
+                        "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 2}, "latency_ms": 5},
+    "answer_request.v1": {"schema_version": 1, "user_ref": "local", "question": "q?"},
+    "answer_response.v1": ANSWERED,
+    "answer_golden.v1": {"id": "a-1", "question": "How so?", "answerable": True, "expected_page_ids": ["1"],
+                         "reference_answer": "Like so."},
+    "error.v1": {"schema_version": 1, "code": "internal", "message": "boom"},
+}
+
+
+def bad(name, mutate):
+    rec = copy.deepcopy(GOOD[name])
+    mutate(rec)
+    with pytest.raises(ValidationError):
+        check(rec, name)
+
+
+@pytest.mark.parametrize("name", GOOD)
+def test_valid_example_passes(name):
+    check(GOOD[name], name)
+
+
+@pytest.mark.parametrize("name", GOOD)
+def test_extra_top_level_property_rejected(name):
+    bad(name, lambda r: r.update(extra=1))
+
+
+@pytest.mark.parametrize("name,path", [
+    ("search_response.v1", ("hits", 0)), ("llm_request.v1", ("messages", 0)), ("llm_response.v1", ("usage",)),
+    ("answer_response.v1", ("citations", 0)), ("answer_response.v1", ("timings_ms",))])
+def test_extra_nested_property_rejected(name, path):
+    def add(r):
+        for p in path:
+            r = r[p]
+        r["extra"] = 1
+    bad(name, add)
+
+
+@pytest.mark.parametrize("name", ["search_request.v1", "llm_request.v1", "answer_request.v1"])
+@pytest.mark.parametrize("ref", ["a@b.com", "", "x" * 65, "a b"])
+def test_user_ref_rejects_emails_and_junk(name, ref):
+    bad(name, lambda r: r.update(user_ref=ref))
+
+
+@pytest.mark.parametrize("name", ["search_request.v1", "llm_request.v1", "answer_request.v1"])
+def test_request_id_optional_but_patterned(name):
+    rec = {**GOOD[name], "request_id": "abc_1-2"}
+    check(rec, name)
+    bad(name, lambda r: r.update(request_id="a/b"))
+
+
+def test_schema_version_must_be_1():
+    bad("error.v1", lambda r: r.update(schema_version=2))
+
+
+def test_search_request_bounds():
+    bad("search_request.v1", lambda r: r.update(top=0))
+    bad("search_request.v1", lambda r: r.update(top=21))
+    bad("search_request.v1", lambda r: r.update(question=""))
+    bad("search_request.v1", lambda r: r.update(question="x" * 2001))
+
+
+def test_search_hit_rules():
+    bad("search_response.v1", lambda r: r["hits"][0].update(url=""))
+    bad("search_response.v1", lambda r: r["hits"][0].update(title=""))
+    bad("search_response.v1", lambda r: r["hits"][0].update(text=""))
+    bad("search_response.v1", lambda r: r["hits"][0].update(heading_path=[]))
+    bad("search_response.v1", lambda r: r["hits"][0].update(page_id="abc"))
+    bad("search_response.v1", lambda r: r.update(mode="magic"))
+    check({**GOOD["search_response.v1"], "hits": []}, "search_response.v1")  # no hits is a valid answer
+
+
+def test_llm_request_rules():
+    bad("llm_request.v1", lambda r: r.update(purpose="chat"))
+    bad("llm_request.v1", lambda r: r.update(messages=[]))
+    bad("llm_request.v1", lambda r: r["messages"][0].update(role="system"))
+    bad("llm_request.v1", lambda r: r["messages"][0].update(content=""))
+    bad("llm_request.v1", lambda r: r.update(max_tokens=4097))
+    bad("llm_request.v1", lambda r: r.update(temperature=1.5))
+    bad("llm_request.v1", lambda r: r.update(model="x"))  # no model field: llm maps purpose to a model
+
+
+def test_llm_response_rules():
+    bad("llm_response.v1", lambda r: r.update(stop_reason="weird"))
+    bad("llm_response.v1", lambda r: r["usage"].update(input_tokens=-1))
+    bad("llm_response.v1", lambda r: r.update(latency_ms=-1))
+
+
+def test_answer_response_refusal_rules():
+    check(REFUSED, "answer_response.v1")
+    bad("answer_response.v1", lambda r: r.update(citations=[]))                       # answered, no citations
+    bad("answer_response.v1", lambda r: r.update(refusal_reason="weak_retrieval"))    # answered with a reason
+    rec = {k: v for k, v in REFUSED.items() if k != "refusal_reason"}
+    with pytest.raises(ValidationError):
+        check(rec, "answer_response.v1")                                               # refused, no reason
+    with pytest.raises(ValidationError):
+        check({**REFUSED, "citations": [CITE]}, "answer_response.v1")                  # refused but cites
+    with pytest.raises(ValidationError):
+        check({**REFUSED, "refusal_reason": "because"}, "answer_response.v1")
+    bad("answer_response.v1", lambda r: r["citations"][0].update(n=0))
+
+
+def test_answer_golden_rules():
+    unans = {"id": "u1", "question": "What is X?", "answerable": False, "expected_page_ids": []}
+    check(unans, "answer_golden.v1")
+    with pytest.raises(ValidationError):
+        check({**unans, "answerable": True}, "answer_golden.v1")  # answerable, no pages, no reference
+    bad("answer_golden.v1", lambda r: r.update(expected_page_ids=[]))
+    bad("answer_golden.v1", lambda r: r.pop("reference_answer"))
+    with pytest.raises(ValidationError):
+        check({**unans, "reference_answer": "x"}, "answer_golden.v1")
+    with pytest.raises(ValidationError):
+        check({**unans, "expected_page_ids": ["1"]}, "answer_golden.v1")
+    bad("answer_golden.v1", lambda r: r.update(expected_page_ids=["1", "1"]))
+    bad("answer_golden.v1", lambda r: r.update(question="hi"))
+
+
+def test_error_codes():
+    bad("error.v1", lambda r: r.update(code="nope"))
+    bad("error.v1", lambda r: r.update(message=""))
+    check({**GOOD["error.v1"], "request_id": "r1"}, "error.v1")
+
+
+@pytest.mark.parametrize("name", ["search_request.v1", "llm_request.v1", "answer_request.v1"])
+def test_trailing_newline_rejected(name):
+    bad(name, lambda r: r.update(request_id="abc\n"))
+    bad(name, lambda r: r.update(user_ref="local\n"))
+
+
+def test_trailing_newline_rejected_elsewhere():
+    bad("error.v1", lambda r: r.update(request_id="abc\n"))
+    bad("search_response.v1", lambda r: r["hits"][0].update(page_id="1\n"))
+    bad("answer_golden.v1", lambda r: r.update(id="a\n"))
+
+
+def test_answered_requires_model_id():
+    bad("answer_response.v1", lambda r: r.pop("model_id"))
+    check({k: v for k, v in REFUSED.items() if k != "model_id"}, "answer_response.v1")  # refused may omit it
+
+
+def test_golden_id_max_64():
+    check({**GOOD["answer_golden.v1"], "id": "a" * 64}, "answer_golden.v1")
+    bad("answer_golden.v1", lambda r: r.update(id="a" * 65))

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "llm_request",
+  "description": "answer -> llm serve, POST /complete. No model field: llm maps purpose to a model id from its env. version=1",
+  "type": "object",
+  "required": ["schema_version", "user_ref", "purpose", "system", "messages", "max_tokens"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"},
+    "user_ref": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}(?![\\s\\S])"},
+    "purpose": {"enum": ["answer", "judge"]},
+    "system": {"type": "string"},
+    "messages": {"type": "array", "minItems": 1, "items": {
+      "type": "object",
+      "required": ["role", "content"],
+      "additionalProperties": false,
+      "properties": {
+        "role": {"enum": ["user", "assistant"]},
+        "content": {"type": "string", "minLength": 1}
+      }
+    }},
+    "max_tokens": {"type": "integer", "minimum": 1, "maximum": 4096},
+    "temperature": {"type": "number", "minimum": 0, "maximum": 1, "default": 0}
+  }
+}

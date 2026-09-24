@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "llm_response",
+  "description": "llm serve -> answer. version=1",
+  "type": "object",
+  "required": ["schema_version", "request_id", "text", "model_id", "stop_reason", "usage", "latency_ms"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"},
+    "text": {"type": "string"},
+    "model_id": {"type": "string", "minLength": 1},
+    "stop_reason": {"enum": ["end_turn", "max_tokens", "stop_sequence", "guardrail_intervened", "content_filtered", "tool_use"]},
+    "usage": {
+      "type": "object",
+      "required": ["input_tokens", "output_tokens"],
+      "additionalProperties": false,
+      "properties": {
+        "input_tokens": {"type": "integer", "minimum": 0},
+        "output_tokens": {"type": "integer", "minimum": 0}
+      }
+    },
+    "latency_ms": {"type": "integer", "minimum": 0}
+  }
+}
