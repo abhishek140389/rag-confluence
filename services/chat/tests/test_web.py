@@ -286,10 +286,205 @@ def test_static_a11y_and_ime_rules():
 
 def test_source_list_has_no_double_numbering():
     css = (Path(web.__file__).parent / "static" / "app.css").read_text()
-    assert re.search(r"\bol\s*\{[^}]*list-style:\s*none", css)
+    assert re.search(r"#source-list\s*\{[^}]*list-style:\s*none", css)
 
 
 def test_textarea_fills_column_without_overflow():
     css = (Path(web.__file__).parent / "static" / "app.css").read_text()
     rule = re.search(r"\ntextarea\s*\{([^}]*)\}", css).group(1)
     assert "width: 100%" in rule and "margin: 0" in rule and "box-sizing: border-box" in css
+
+
+NODE_LIB = """
+globalThis.document = {
+  querySelector: (sel) => ({ content: sel.includes("confluence-host") ? "wiki.example.test" : '{"refusal":"","reasons":{}}' }),
+  getElementById: () => ({ addEventListener() {} }),
+};
+const lib = require(process.argv[2]);
+const input = JSON.parse(process.argv[3]);
+"""
+needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+
+
+def node_run(tmp_path, body: str, arg):
+    """Runs `body` (JS using `lib` and `input`) against static/app.js; returns its JSON stdout."""
+    js = Path(web.__file__).parent / "static" / "app.js"
+    script = tmp_path / "n.cjs"
+    script.write_text(NODE_LIB + body)
+    out = subprocess.run(["node", str(script), str(js), json.dumps(arg)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def cite(n, page_id, title="T", url=None):
+    c = {"n": n, "chunk_id": f"c{n}", "title": title, "url": url or f"https://wiki.example.test/p/{page_id}"}
+    if page_id is not None:
+        c["page_id"] = page_id
+    return c
+
+
+GROUP = "console.log(JSON.stringify(lib.groupSources(input)));"
+PARSE = "console.log(JSON.stringify(lib.parseAnswer(input)));"
+
+
+@needs_node
+def test_group_sources_by_page_in_first_appearance_order(tmp_path):
+    cs = [cite(2, "22", "B"), cite(3, "11", "A"), cite(4, "22", "B"), cite(5, "11", "A"), cite(6, "33", "C")]
+    got = node_run(tmp_path, GROUP, cs)
+    assert [g["markers"] for g in got] == [[2, 4], [3, 5], [6]]
+    assert [g["title"] for g in got] == ["B", "A", "C"]
+
+
+@needs_node
+def test_group_sources_edge_cases(tmp_path):
+    assert node_run(tmp_path, GROUP, []) == []
+    one = node_run(tmp_path, GROUP, [cite(1, "11")])
+    assert len(one) == 1 and one[0]["markers"] == [1]
+    # page_id missing: fall back to url, so same url groups and different urls do not
+    got = node_run(tmp_path, GROUP, [cite(1, None, url="https://x/a"), cite(2, None, url="https://x/b"), cite(3, None, url="https://x/a")])
+    assert [g["markers"] for g in got] == [[1, 3], [2]]
+
+
+@needs_node
+def test_web_and_cli_group_sources_identically(tmp_path):
+    from chat.__main__ import render
+    cs = [cite(2, "22", "B"), cite(3, "11", "A"), cite(4, "22", "B"), cite(5, "33", "C"), cite(6, "11", "A")]
+    web_lines = [f"{''.join(f'[{n}]' for n in g['markers'])} {g['title']} - {g['url']}"
+                 for g in node_run(tmp_path, GROUP, cs)]
+    resp = {"answer": "a", "refused": False, "citations": cs}
+    assert render(resp).split("Sources:\n")[1].splitlines() == web_lines
+
+
+def blocks(tmp_path, text):
+    return node_run(tmp_path, PARSE, text)
+
+
+def flat(parts):
+    return "".join(p["text"] for p in parts)
+
+
+@needs_node
+def test_parse_paragraphs_and_line_breaks(tmp_path):
+    b = blocks(tmp_path, "one\ntwo\n\nthree [1]")
+    assert [x["type"] for x in b] == ["p", "p"]
+    assert [flat(ln) for ln in b[0]["lines"]] == ["one", "two"]
+    assert flat(b[1]["lines"][0]) == "three [1]"
+
+
+@needs_node
+def test_parse_bold_and_unmatched(tmp_path):
+    parts = blocks(tmp_path, "a **b** c **d**")[0]["lines"][0]
+    assert [(p["text"], p["bold"]) for p in parts] == [("a ", False), ("b", True), (" c ", False), ("d", True)]
+    parts = blocks(tmp_path, "a **b and no close")[0]["lines"][0]
+    assert parts == [{"text": "a **b and no close", "bold": False}]
+    parts = blocks(tmp_path, "x **** y")[0]["lines"][0]
+    assert all(not p["bold"] for p in parts) and flat(parts) == "x **** y"
+
+
+@needs_node
+def test_parse_bold_does_not_cross_paragraphs_or_lines(tmp_path):
+    b = blocks(tmp_path, "start **open\n\nclose** end")
+    assert all(not p["bold"] for blk in b for ln in blk["lines"] for p in ln)
+    assert flat(b[0]["lines"][0]) == "start **open" and flat(b[1]["lines"][0]) == "close** end"
+
+
+@needs_node
+def test_parse_lists(tmp_path):
+    b = blocks(tmp_path, "intro:\n1. one **x**\n2. two\n\n- a\n* b")
+    assert [x["type"] for x in b] == ["p", "ol", "ul"]
+    assert b[1]["start"] == 1 and [flat(i) for i in b[1]["items"]] == ["one x", "two"]
+    assert any(p["bold"] for p in b[1]["items"][0])
+    assert [flat(i) for i in b[2]["items"]] == ["a", "b"]
+
+
+@needs_node
+def test_parse_list_continues_across_blank_lines_and_keeps_start(tmp_path):
+    b = blocks(tmp_path, "3. c\n\n4. d\n\n5. e")
+    assert len(b) == 1 and b[0]["type"] == "ol" and b[0]["start"] == 3 and len(b[0]["items"]) == 3
+    b = blocks(tmp_path, "1. a\n\nsome text\n\n2. b")
+    assert [x["type"] for x in b] == ["ol", "p", "ol"] and b[2]["start"] == 2
+
+
+@needs_node
+def test_parse_html_and_unsupported_syntax_stay_literal(tmp_path):
+    for text in ("<img src=x onerror=alert(1)> and <script>alert(1)</script>", "# heading", "`code`", "*italic*",
+                 "[link](http://evil.test)", "![i](http://evil.test/x.png)", "-no space", "1.no space"):
+        b = blocks(tmp_path, text)
+        assert len(b) == 1 and b[0]["type"] == "p" and flat(b[0]["lines"][0]) == text and not b[0]["lines"][0][0]["bold"]
+
+
+@needs_node
+@pytest.mark.parametrize("unit", ["*", "**a", "** ", "- **x\n", "1. ", "**a\n\n"])
+def test_parse_adversarial_input_is_linear(tmp_path, unit):
+    # Input is built inside node so it can be large; a quadratic parser takes seconds at 800k characters.
+    body = """
+    const time = (n) => { const t = process.hrtime.bigint(); lib.parseAnswer(input.repeat(n)); return Number(process.hrtime.bigint() - t) / 1e6; };
+    time(1000);
+    const small = Math.max(time(200000 / input.length), 1), big = time(800000 / input.length);
+    console.log(JSON.stringify({ small, big }));
+    """
+    t = node_run(tmp_path, body, unit)
+    assert t["big"] < 1500 and t["big"] / t["small"] < 8, t
+
+
+FAKE_DOM = """
+const mk = (tagName) => ({ tagName, children: [], textContent: "", attrs: {},
+  appendChild(c) { this.children.push(c); return c; },
+  replaceChildren(...c) { this.children = c; },
+  setAttribute(k, v) { this.attrs[k] = v; } });
+document.createElement = mk;
+document.createTextNode = (t) => ({ tagName: "#text", textContent: t, children: [] });
+const dump = (n) => ({ tag: n.tagName, text: n.textContent, start: n.start, href: n.href, kids: n.children.map(dump) });
+"""
+
+
+@needs_node
+def test_render_answer_builds_expected_elements(tmp_path):
+    body = FAKE_DOM + "const root = mk('div'); lib.renderAnswer(root, input); console.log(JSON.stringify(dump(root)));"
+    root = node_run(tmp_path, body, "3. a\n**b**")
+    ol, p = root["kids"]
+    assert ol["tag"] == "ol" and ol["start"] == 3 and [k["tag"] for k in ol["kids"]] == ["li"]
+    assert ol["kids"][0]["kids"][0]["text"] == "a"
+    assert p["tag"] == "p" and [k["tag"] for k in p["kids"]] == ["strong"] and p["kids"][0]["text"] == "b"
+
+
+@needs_node
+def test_grouped_sources_render_one_entry_per_page(tmp_path):
+    body = FAKE_DOM + """
+    const ul = mk('ol');
+    lib.groupSources(input).forEach((g) => ul.appendChild(lib.sourceItem(g)));
+    console.log(JSON.stringify(dump(ul)));"""
+    out = node_run(tmp_path, body, [cite(3, "33", "Author"), cite(4, "33", "Author"), cite(5, "55", "Other")])
+    assert len(out["kids"]) == 2
+    link = out["kids"][0]["kids"][0]
+    assert link["tag"] == "a" and link["text"] == "[3][4] Author" and link["href"].endswith("/p/33")
+
+
+@needs_node
+@pytest.mark.parametrize("text", ["- ", "* ", "1. ", "*   ", "** **"])
+def test_parse_empty_items_and_blank_bold_stay_literal(tmp_path, text):
+    b = blocks(tmp_path, text)
+    assert len(b) == 1 and b[0]["type"] == "p"
+    assert flat(b[0]["lines"][0]) == text and not any(p["bold"] for p in b[0]["lines"][0])
+
+
+@needs_node
+def test_parse_list_number_limited_to_three_digits(tmp_path):
+    assert blocks(tmp_path, "1000. x")[0]["type"] == "p"
+    b = blocks(tmp_path, "999. x")
+    assert b[0]["type"] == "ol" and b[0]["start"] == 999
+
+
+def test_refusal_wording_is_friendly_and_served_to_the_page():
+    from chat.__main__ import REASONS, REFUSAL
+    assert REFUSAL == "I can't answer that from the indexed pages."
+    assert REASONS == {
+        "weak_retrieval": "I could not find a page that matches your question well.",
+        "model_declined": "The pages I found do not contain the answer.",
+        "no_citation": ("I could not base an answer on your pages. I only answer questions about your Confluence content, "
+                        "so try asking about a specific page or topic."),
+    }
+    import html as _h
+    page = web.build_assets("")["/"][0].decode()
+    meta = _h.unescape(re.search(r'<meta name="texts" content="([^"]*)"', page).group(1))
+    assert json.loads(meta) == {"refusal": REFUSAL, "reasons": REASONS}

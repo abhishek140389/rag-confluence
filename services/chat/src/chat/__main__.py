@@ -15,9 +15,10 @@ from rag_common.http import UpstreamError, post_json
 ANSWER_TIMEOUT_S = 190
 REFUSAL = "I can't answer that from the indexed pages."
 REASONS = {
-    "weak_retrieval": "no page matched the question well enough",
-    "model_declined": "the pages found do not contain the answer",
-    "no_citation": "the draft answer could not be tied to a page",
+    "weak_retrieval": "I could not find a page that matches your question well.",
+    "model_declined": "The pages I found do not contain the answer.",
+    "no_citation": ("I could not base an answer on your pages. I only answer questions about your Confluence content, "
+                    "so try asking about a specific page or topic."),
 }
 
 
@@ -44,7 +45,7 @@ def user_ref_ok(user_ref: str) -> bool:
 
 def render(resp: dict) -> str:
     if resp["refused"]:
-        return clean(f"{REFUSAL}\nReason: {REASONS.get(resp['refusal_reason'], resp['refusal_reason'])}.")
+        return clean(f"{REFUSAL} {REASONS.get(resp['refusal_reason'], resp['refusal_reason'])}")
     pages: dict[str, list] = {}  # one Sources line per page, carrying every marker that points at it
     for c in resp["citations"]:
         pages.setdefault(c["page_id"], []).append(c)

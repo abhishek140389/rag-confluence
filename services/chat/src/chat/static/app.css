@@ -32,13 +32,17 @@ button {
   border: 0; border-radius: 6px; padding: .5rem 1.25rem; cursor: pointer;
 }
 button:disabled { opacity: .6; cursor: progress; }
-.answer { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1.5rem; }
+.answer { overflow-wrap: anywhere; margin-top: 1.5rem; }
+.answer p { margin: 0 0 .75rem; }
+.answer ol, .answer ul { margin: 0 0 .75rem; padding-left: 1.5rem; }
+.answer ul { list-style: disc; }
+.answer ol { list-style: decimal; }
 .refusal, .error {
   border-left: 4px solid; border-radius: 4px; padding: .75rem 1rem; margin-top: 1.5rem; overflow-wrap: anywhere;
 }
 .refusal { background: var(--refuse-bg); border-color: var(--refuse-line); }
 .error { background: var(--error-bg); border-color: var(--error-line); }
-ol { list-style: none; padding: 0; margin: 0; } /* items carry their own [n] */
+#source-list { list-style: none; padding: 0; margin: 0; } /* items carry their own [n] */
 li { margin-bottom: .5rem; overflow-wrap: anywhere; }
 a { color: var(--accent); }
 [hidden] { display: none !important; }
