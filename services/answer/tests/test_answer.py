@@ -29,7 +29,7 @@ class Fake:
         check(req, "search_request.v1")
         if self.search_exc:
             raise self.search_exc
-        return {"schema_version": 1, "request_id": req["request_id"], "mode": self.mode, "hits": self.hits}
+        return {"schema_version": 1, "request_id": req["request_id"], "mode": self.mode, "hits": self.hits[:req["top"]]}
 
     def complete(self, req):
         self.llms.append(req)
@@ -369,3 +369,35 @@ def test_error_path_logs_done_with_status_error_and_no_text(caplog):
         answer({**REQ, "question": "SECRETQUESTION?"}, f.deps(), CFG)
     line = next(m for m in caplog.messages if m.startswith("answer.done"))
     assert "request_id=r1" in line and "status=error" in line and "SECRET" not in caplog.text
+
+
+def test_top_default_is_8_and_env_overrides():
+    assert Config().top == 8 and load_config({}).top == 8
+    assert load_config({"ANSWER_TOP": "6"}).top == 6 and load_config({"ANSWER_TOP": "20"}).top == 20
+
+
+def test_top_rejected_at_startup_when_invalid_or_above_contract_max():
+    for bad in ("0", "-1", "abc", "2.5", "21"):
+        with pytest.raises(ValueError):
+            load_config({"ANSWER_TOP": bad})
+
+
+def test_default_sends_top_8_and_exactly_8_blocks_in_rank_order():
+    f = Fake(hits=[hit(i) for i in range(1, 21)], reply="See [8].")
+    r = go(f)
+    assert f.searches[0]["top"] == 8
+    user = f.llms[0]["messages"][-1]["content"] if "messages" in f.llms[0] else f.llms[0]["user"]
+    nums = re.findall(r"^\[(\d+)\] ", user, re.M)
+    assert nums == [str(i) for i in range(1, 9)] and "text 8" in user and "text 9" not in user
+    assert [c["n"] for c in r["citations"]] == [8]
+
+
+def test_marker_9_out_of_range_with_8_blocks():
+    f = Fake(hits=[hit(i) for i in range(1, 9)], reply="Yes [8] and [9].")
+    assert [c["n"] for c in go(f)["citations"]] == [8]
+
+
+def test_eight_large_blocks_trim_whole_lowest_ranked_first():
+    hits = [hit(i, text=chr(96 + i) * 5000) for i in range(1, 9)]
+    _, user, used = build_prompt("Q", hits, 12000)
+    assert [h["chunk_id"] for h in used] == ["c1", "c2"] and "c" * 5000 not in user

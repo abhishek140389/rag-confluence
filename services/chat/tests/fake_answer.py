@@ -1,6 +1,6 @@
 """Fake answer service for tests and the browser check. Invented data only.
 Run: python tests/fake_answer.py PORT   (or python -m fake_answer PORT from tests/)
-Question "refuse" gets a refusal; "twochunks" (one page, two headings) and "markdown" exercise grouping and rendering, "deeplink" inline [n] links, "codeblock" headings, a fenced block and inline code; "xss" gets hostile-looking text and URLs the page must render inert."""
+Question "refuse" gets a refusal; "twochunks" (one page, two headings) and "markdown" exercise grouping and rendering, "deeplink" inline [n] links, "plainpage" many markers to one page without a heading (muted, not links), "codeblock" headings, a fenced block and inline code; "xss" gets hostile-looking text and URLs the page must render inert."""
 import sys
 import threading
 
@@ -28,6 +28,10 @@ def answer_for(req: dict) -> dict:
         text = "Roll back first [1], then check preflight [2]. Nothing backs [9] and [1000] and [1,2]."
         cites = [{"n": 1, "chunk_id": "c1", "page_id": "11", "url": f"{CONF}/11#Rollback", "title": "Deploy runbook"},
                  {"n": 2, "chunk_id": "c2", "page_id": "11", "url": f"{CONF}/11#Preflight", "title": "Deploy runbook"}]
+    if q == "plainpage":
+        text = ("Start the job [1][2], check the logs [3], then restart [1]. Repeat the check [2][3] and confirm [1].\n\n"
+                "- Verify [1]\n- Verify again [2]\n- Finish [3]")
+        cites = [{"n": n, "chunk_id": f"c{n}", "page_id": "11", "url": f"{CONF}/11", "title": "Deploy runbook"} for n in (1, 2, 3)]
     if q == "markdown":
         text = ("Here is the **short version** [1].\n\n1. Install the **runtime** [1]\n2. Configure the sync job\n"
                 "3. Run it [2]\n\nThings to avoid:\n- Skipping the **backup**\n* Editing live pages\n\nThat is all, see [2].")

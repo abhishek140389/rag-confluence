@@ -41,7 +41,7 @@ def load_prompt(version: str = PROMPT_VERSION) -> str:
 @dataclass(frozen=True)
 class Config:
     min_score: float | None = None  # rerank-score gate; None = off
-    top: int = 5
+    top: int = 8
     budget_chars: int = 12000  # context size cap, whole blocks only
     max_tokens: int = 1024
     retrieve_timeout_s: float = 60.0  # the reranker can swap on a small machine
@@ -57,7 +57,7 @@ def load_config(env: dict[str, str] | os._Environ = os.environ) -> Config:
 
     raw = env.get("ANSWER_MIN_SCORE", "").strip()
     cfg = Config(min_score=float(raw) if raw else None,
-                 top=int(env.get("ANSWER_TOP") or 5),
+                 top=int(env.get("ANSWER_TOP") or 8),
                  budget_chars=int(env.get("ANSWER_CONTEXT_CHARS") or 12000),
                  max_tokens=int(env.get("ANSWER_MAX_TOKENS") or 1024),
                  retrieve_timeout_s=seconds("ANSWER_RETRIEVE_TIMEOUT_S", 60.0),

@@ -8,7 +8,7 @@
   "properties": {
     "schema_version": {"const": 1},
     "chunk_id": {"type": "string", "minLength": 1},
-    "page_id": {"type": "string", "pattern": "^[0-9]+$"},
+    "page_id": {"type": "string", "pattern": "^[0-9]+(?![\\s\\S])"},
     "title": {"type": "string"},
     "space_id": {"type": "string"},
     "version": {"type": "integer", "minimum": 1},

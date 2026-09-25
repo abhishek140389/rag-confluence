@@ -250,6 +250,43 @@ def test_answer_score_rejects_bad_thresholds(tmp_path, flag, bad):
     assert e.value.code == 2
 
 
+@pytest.mark.parametrize("bad", ["nan", "inf", "-0.1", "1.5"])
+def test_score_rejects_bad_min_recall_and_writes_no_report(tmp_path, bad):
+    setup(tmp_path, [g("q1", ["1"])], [r("q1", ["1"])])
+    with pytest.raises(SystemExit) as e:
+        main(["score", "--data-dir", str(tmp_path), "--min-recall", bad])
+    assert e.value.code == 2
+    assert not (tmp_path / "evals").exists()
+
+
+@pytest.mark.parametrize("ok", ["0", "1"])
+def test_score_accepts_boundary_min_recall(tmp_path, ok):
+    setup(tmp_path, [g("q1", ["1"])], [r("q1", ["1"])])
+    assert main(["score", "--data-dir", str(tmp_path), "--min-recall", ok]) == 0
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "2.5", "abc", "nan"])
+def test_score_rejects_bad_k_and_writes_no_report(tmp_path, bad):
+    setup(tmp_path, [g("q1", ["1"])], [r("q1", ["1"])])
+    with pytest.raises(SystemExit) as e:
+        main(["score", "--data-dir", str(tmp_path), "--k", bad])
+    assert e.value.code == 2
+    assert not (tmp_path / "evals").exists()
+
+
+def test_score_accepts_k_larger_than_the_candidates(tmp_path):
+    setup(tmp_path, [g("q1", ["1"])], [r("q1", ["1"])])
+    assert main(["score", "--data-dir", str(tmp_path), "--k", "500"]) == 0
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-0.1", "1.5"])
+def test_answer_score_bad_threshold_writes_no_report(tmp_path, bad):
+    answer_setup(tmp_path)
+    with pytest.raises(SystemExit):
+        main(["answer-score", "--data-dir", str(tmp_path), "--min-refused", bad])
+    assert not (tmp_path / "evals").exists()
+
+
 @pytest.mark.parametrize("ok", ["0", "1"])
 def test_answer_score_accepts_boundary_thresholds(tmp_path, ok):
     answer_setup(tmp_path)
