@@ -57,7 +57,7 @@ def test_answered_maps_citations_in_order_of_appearance():
     f = Fake(reply="First [3], then [1], again [3].")
     r = go(f)
     assert not r["refused"] and [c["n"] for c in r["citations"]] == [3, 1]
-    assert r["citations"][0] == {"n": 3, "chunk_id": "c3", "page_id": "1003", "url": "https://x/3#H-S3", "title": "Title 3"}
+    assert r["citations"][0] == {"n": 3, "chunk_id": "c3", "page_id": "1003", "url": "https://x/3#S3", "title": "Title 3"}
     assert r["prompt_version"] == "answer.v2" and r["model_id"] == "m"
 
 

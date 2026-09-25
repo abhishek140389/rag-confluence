@@ -52,7 +52,7 @@ function pushLit(out, s) {
   if (last < s.length) out.push({ text: s.slice(last), bold: false });
 }
 
-function parseInline(line) {
+function parseBold(line) {
   // **bold** within one line; an unmatched or empty ** stays literal. Linear: each indexOf resumes where the last stopped.
   // [n] markers outside bold become {t:"cite", n} nodes; renderAnswer decides whether they link.
   const out = [];
@@ -75,17 +75,59 @@ function parseInline(line) {
   return out;
 }
 
+function parseInline(line) {
+  // `code` spans first (text inside is never parsed further), then bold and [n] in the text between them.
+  // A span is one backtick, non-empty text, one backtick. Any run of 2+ backticks, an empty pair, or an unmatched
+  // backtick stays literal. Linear: every indexOf resumes after the position the previous one reached.
+  if (line.indexOf("`") < 0) return parseBold(line);
+  const out = [];
+  let i = 0;
+  let from = 0; // start of text not yet emitted
+  const add = (t) => { parseBold(t).forEach((x) => out.push(x)); }; // not push(...x): a huge line would overflow the stack
+  const runEnd = (k) => { while (line[k] === "`") k++; return k; };
+  while (i < line.length) {
+    const open = line.indexOf("`", i);
+    if (open < 0) break;
+    if (line[open + 1] === "`") { i = runEnd(open); continue; }
+    const close = line.indexOf("`", open + 1);
+    if (close < 0) break;
+    if (line[close + 1] === "`") { i = runEnd(close); continue; }
+    if (open > from) add(line.slice(from, open));
+    out.push({ text: line.slice(open + 1, close), code: true });
+    i = from = close + 1;
+  }
+  if (from < line.length) add(line.slice(from));
+  return out;
+}
+
 // At most 3 digits: a longer number would be clipped by the list indent on a narrow screen, so it stays plain text.
 const OL_LINE = /^ {0,3}(\d{1,3})\. (.*)$/;
 const UL_LINE = /^ {0,3}[-*] (.*)$/;
+const HEAD_LINE = /^(#{1,6}) (.*)$/; // column 0; 7+ hashes fail because the 7th # is not a space
+const FENCE_LINE = /^```[A-Za-z0-9+#-]{0,20}$/; // the language word is accepted and dropped, never rendered
 
 function parseAnswer(text) {
-  // Returns blocks: {type:"p", lines:[inline]} | {type:"ol", start, items:[inline]} | {type:"ul", items:[inline]}.
+  // Returns blocks: {type:"p", lines:[inline]} | {type:"ol", start, items:[inline]} | {type:"ul", items:[inline]}
+  //   | {type:"h", level, parts:[inline]} | {type:"code", text}.
   // Blank lines end paragraphs; a list carries on across blank lines when the next item is the same kind.
+  // A fence line opens a code block, the next exact ``` line closes it. An unclosed fence makes the rest of the
+  // answer code: code is never interpreted, so that is the inert choice (and what CommonMark does).
   const blocks = [];
   let cur = null;
   let blank = false;
+  let code = null; // lines of the open code block
   text.split(/\r\n|\r|\n/).forEach((line) => {
+    if (code) {
+      if (line === "```") { blocks.push({ type: "code", text: code.join("\n") }); code = null; } else code.push(line);
+      return;
+    }
+    if (FENCE_LINE.test(line)) { code = []; cur = null; blank = false; return; }
+    const hd = HEAD_LINE.exec(line);
+    if (hd && hd[2].trim()) {
+      blocks.push({ type: "h", level: hd[1].length, parts: parseInline(hd[2].trim()) });
+      cur = null; blank = false;
+      return;
+    }
     if (!line.trim()) { blank = true; return; }
     let ol = OL_LINE.exec(line);
     if (ol && !ol[2].trim()) ol = null; // an empty item is just text
@@ -106,6 +148,7 @@ function parseAnswer(text) {
     }
     blank = false;
   });
+  if (code) blocks.push({ type: "code", text: code.join("\n") });
   return blocks;
 }
 
@@ -131,7 +174,11 @@ function markerNode(text, url, label) {
 
 function appendInline(parent, parts, cites) {
   parts.forEach((p) => {
-    if (p.t === "cite") {
+    if (p.code) {
+      const c = document.createElement("code");
+      c.textContent = p.text;
+      parent.appendChild(c);
+    } else if (p.t === "cite") {
       const c = cites.get(p.n);
       parent.appendChild(markerNode(p.raw, c && c.url, c && "Source " + p.n + ": " + c.title));
     } else if (p.bold) {
@@ -147,6 +194,27 @@ function appendInline(parent, parts, cites) {
 function renderAnswer(container, text, cites = new Map()) {
   container.replaceChildren();
   parseAnswer(text).forEach((blk) => {
+    if (blk.type === "h") {
+      // A div with role=heading, not h1..h6: the page owns the h1/h2 outline and model text must not reshuffle it.
+      // Levels 1..6 map to aria-level 3..6 (deeper ones share 6), below the page's "Answer" h2.
+      const h = document.createElement("div");
+      h.setAttribute("role", "heading");
+      h.setAttribute("aria-level", String(Math.min(blk.level + 2, 6)));
+      h.className = "ans-h";
+      appendInline(h, blk.parts, cites);
+      container.appendChild(h);
+      return;
+    }
+    if (blk.type === "code") {
+      const pre = document.createElement("pre");
+      pre.tabIndex = 0; // a sideways-scrolling region must be keyboard reachable (Safari); the label names it for screen readers
+      pre.setAttribute("aria-label", "Code");
+      const c = document.createElement("code");
+      c.textContent = blk.text;
+      pre.appendChild(c);
+      container.appendChild(pre);
+      return;
+    }
     if (blk.type === "p") {
       const p = document.createElement("p");
       blk.lines.forEach((parts, i) => {

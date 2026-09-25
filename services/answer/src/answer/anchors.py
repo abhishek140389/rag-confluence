@@ -1,20 +1,15 @@
-"""Deep-link fragment for a citation, computed from the retrieved hit's own heading_path (never from model text).
-
-Measured on the live site (see README "Deep links"): Confluence Cloud heading id = page title and heading text, each
-with spaces removed, joined by "-". Nested headings use only the most specific (last) heading. Other characters stay
-as they are; the browser percent-decodes the fragment before matching the id, so we percent-encode everything but
-letters, digits and "-._~:()".
-"""
+"""Deep-link for a citation: Confluence's own heading id, computed from the retrieved hit's heading_path (never from
+model text). Measured in a real browser: id = the heading's plain text with each space replaced by "-", nothing else
+changed, no page-title prefix (see README "Deep links")."""
 import re
 from urllib.parse import quote
 
-_SAFE = "-._~:()"
 _MAX_ANCHOR = 512
 # parse's _inline writes these into heading text: **bold**, *italic*, `code`, [text](href). Images are dropped by parse.
 _LINK = re.compile(r"\[([^\[\]]*)\]\((?:[^()\s]|\([^()\s]*\))*\)")
 _CODE = re.compile(r"`([^`]*)`")
 _BOLD = re.compile(r"\*\*([^*]+)\*\*")
-_ITALIC = re.compile(r"\*([^*]+)\*")
+_ITALIC = re.compile(r"(?<![\w*])\*([^*\s][^*]*?)\*(?![\w*])")
 
 
 def _plain(heading: str) -> str | None:
@@ -33,33 +28,29 @@ def _is_attachment(chunk_id: str) -> bool:
     return len(parts) == 4 and parts[1].startswith("att")
 
 
-def confluence_anchor(heading_path: list[str]) -> str | None:
-    """-> percent-encoded id, or None when the hit should link to the page top."""
-    if len(heading_path) < 2:
-        return None
-    if any("[REDACTED:" in s for s in (heading_path[0], heading_path[-1])):
-        return None
-    plain = _plain(heading_path[-1])
-    if plain is None:
-        return None
-    title, heading = "".join(heading_path[0].split()), "".join(plain.split())  # title is plain text already
-    if not title or not heading:
-        return None
-    anchor = quote(f"{title}-{heading}", safe=_SAFE)
-    return anchor if len(anchor) <= _MAX_ANCHOR else None
-
-
-def _ambiguous(hit: dict, others: list[dict]) -> bool:
-    """Another used hit on the same page has the same last heading in a different section: the id could mean either."""
+def _ambiguous(hit: dict, others) -> bool:
+    """Another used hit on the same page has the same last heading in a different section."""
     sec = hit["chunk_id"].split(":")[1:2]
     return any(o["page_id"] == hit["page_id"] and o["heading_path"][-1:] == hit["heading_path"][-1:]
                and o["chunk_id"].split(":")[1:2] != sec for o in others)
 
 
-def deep_link(hit: dict, used: list[dict] = ()) -> str:
+def heading_fragment(hit: dict, used=()) -> str | None:
+    """-> percent-encoded id (no leading "#"), or None when the hit should link to the page top."""
+    hp = hit["heading_path"]
+    if len(hp) < 2 or "#" in hit["url"] or _is_attachment(hit["chunk_id"]) or _ambiguous(hit, used):
+        return None
+    if any("[REDACTED:" in x for x in (hp[0], hp[-1])):
+        return None
+    plain = _plain(hp[-1])
+    # Unverified how Confluence encodes edge or repeated spaces, and other whitespace: link to the page instead.
+    if not plain or plain != plain.strip() or re.search(r"[^\S ]|  ", plain):
+        return None
+    frag = quote(plain.replace(" ", "-"), safe="!-._~")
+    return frag if len(frag) <= _MAX_ANCHOR else None
+
+
+def deep_link(hit: dict, used=()) -> str:
     """The hit's url with a heading fragment when one is safe to add, else the url unchanged."""
-    url = hit["url"]
-    if "#" in url or _is_attachment(hit["chunk_id"]) or _ambiguous(hit, used):
-        return url
-    anchor = confluence_anchor(hit["heading_path"])
-    return f"{url}#{anchor}" if anchor else url
+    frag = heading_fragment(hit, used)
+    return f"{hit['url']}#{frag}" if frag else hit["url"]
