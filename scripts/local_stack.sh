@@ -42,6 +42,11 @@ CHAT_UI_URL="${CHAT_UI_URL:-http://127.0.0.1:8004}"
 export RETRIEVE_URL LLM_URL ANSWER_URL CHAT_UI_URL
 # The reranker score is the only relevance signal the gate can use, so a threshold implies rerank mode.
 RETRIEVE_MODE="${RETRIEVE_MODE:-$([[ -n "${ANSWER_MIN_SCORE:-}" ]] && echo hybrid+rerank || echo hybrid)}"
+case "$RETRIEVE_MODE" in  # same list as MODES in retrieve/__main__.py; also keeps `|` out of the SVC fields below
+  vector|keyword|hybrid|hybrid+rerank) ;;
+  *) echo "refusing RETRIEVE_MODE: must be vector, keyword, hybrid or hybrid+rerank" >&2; exit 64 ;;
+esac
+[[ "$ROOT" != *"|"* ]] || { echo "refusing repo path containing '|' (used as a field separator)" >&2; exit 64; }
 WAIT_SECS="${WAIT_SECS:-180}"
 LOGS="$DATA_DIR/logs"; PIDS="$DATA_DIR/logs/stack.pids"
 
@@ -51,20 +56,35 @@ port_of() {  # loopback only: refuse anything that would expose an unauthenticat
 }
 RP="$(port_of "$RETRIEVE_URL")"; LP="$(port_of "$LLM_URL")"; AP="$(port_of "$ANSWER_URL")"; CP="$(port_of "$CHAT_UI_URL")"
 
-# name|directory|command
+# Each child starts with an environment built from scratch (env -i): base keys plus its own list, only if set.
+# Nothing else in .env or the caller's shell reaches a server. CONFLUENCE_API_TOKEN and CONFLUENCE_EMAIL are in no list on purpose: only ingest needs them.
+# To give a service another key, add it to that service's list below (and to the README note).
+BASE_KEYS="PATH HOME USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM UV_CACHE_DIR UV_PYTHON XDG_CACHE_HOME XDG_DATA_HOME XDG_CONFIG_HOME UV_PROJECT_ENVIRONMENT UV_PYTHON_INSTALL_DIR UV_INDEX_URL UV_EXTRA_INDEX_URL UV_NATIVE_TLS UV_OFFLINE SSL_CERT_FILE REQUESTS_CA_BUNDLE HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy"
+LS_KEYS="LANGSMITH_TRACING LANGSMITH_PAYLOAD LANGSMITH_API_KEY LANGSMITH_PROJECT LANGSMITH_ENDPOINT LANGSMITH_WORKSPACE_ID"
+# name|directory|command|extra env keys
+# keep `--port N` LAST in the command: is_ours matches " serve " and a command line ending in `--port N`
 SVC=(
-  "retrieve|$ROOT/services/retrieve|uv run python -m retrieve serve --mode $RETRIEVE_MODE --port $RP"
-  "llm|$ROOT|uv run --package rag-llm python -m llm serve --port $LP"
-  "answer|$ROOT|uv run --package rag-answer python -m answer serve --port $AP"
-  # keep `--port N` LAST: is_ours matches " serve " and a command line ending in `--port N`
-  "chat-ui|$ROOT|uv run --package rag-chat python -m chat serve --port $CP"
+  "retrieve|$ROOT/services/retrieve|uv run python -m retrieve serve --mode $RETRIEVE_MODE --port $RP|DATA_DIR DATABASE_URL $LS_KEYS HF_HOME HF_HUB_OFFLINE TRANSFORMERS_OFFLINE HF_HUB_CACHE SENTENCE_TRANSFORMERS_HOME TRANSFORMERS_CACHE TOKENIZERS_PARALLELISM PYTORCH_ENABLE_MPS_FALLBACK RAG_CONTRACTS_DIR"
+  "llm|$ROOT|uv run --package rag-llm python -m llm serve --port $LP|AWS_PROFILE AWS_REGION BEDROCK_MODEL_ID BEDROCK_MODEL_ID_JUDGE LLM_ALLOW_NON_EU AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CA_BUNDLE AWS_EC2_METADATA_DISABLED AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_SESSION_NAME $LS_KEYS RAG_CONTRACTS_DIR"
+  "answer|$ROOT|uv run --package rag-answer python -m answer serve --port $AP|RETRIEVE_URL LLM_URL ANSWER_MIN_SCORE ANSWER_TOP ANSWER_CONTEXT_CHARS ANSWER_MAX_TOKENS ANSWER_RETRIEVE_TIMEOUT_S ANSWER_LLM_TIMEOUT_S DATA_DIR $LS_KEYS RAG_CONTRACTS_DIR"
+  "chat-ui|$ROOT|uv run --package rag-chat python -m chat serve --port $CP|ANSWER_URL CHAT_USER_REF CONFLUENCE_BASE_URL RAG_CONTRACTS_DIR"
 )
 URLS=("$RETRIEVE_URL" "$LLM_URL" "$ANSWER_URL" "$CHAT_UI_URL")
+
+set_keys() {  # sets ENVARGS to KEY=VALUE for each listed key that is set (bash 3.2: no associative arrays)
+  local k; ENVARGS=()
+  for k in $1; do [[ -n "${!k+x}" ]] && ENVARGS+=("$k=${!k}"); done
+  return 0
+}
+key_names() {  # the names that would be passed, never the values
+  local a; set_keys "$1"
+  for a in ${ENVARGS[@]+"${ENVARGS[@]}"}; do printf '%s ' "${a%%=*}"; done
+}
 
 if [[ $DRY == 1 ]]; then
   echo "DATA_DIR=$DATA_DIR  logs=$LOGS"
   echo "docker compose -f $ROOT/infra/docker-compose.yml up -d"
-  for i in "${!SVC[@]}"; do IFS='|' read -r n d c <<< "${SVC[$i]}"; echo "[$n] (cd $d) $c  -> ${URLS[$i]}/health"; done
+  for i in "${!SVC[@]}"; do IFS='|' read -r n d c k <<< "${SVC[$i]}"; echo "[$n] (cd $d) $c  -> ${URLS[$i]}/health"; echo "[$n] env keys: $(key_names "$BASE_KEYS $k")"; done
   exit 0
 fi
 
@@ -135,12 +155,14 @@ done
 
 CHILDREN=()
 for i in "${!SVC[@]}"; do
-  IFS='|' read -r n d c <<< "${SVC[$i]}"
+  IFS='|' read -r n d c k <<< "${SVC[$i]}"
   if curl -sS -o /dev/null --max-time 2 "${URLS[$i]}/health" 2>/dev/null; then
     echo "$n: something already answers at ${URLS[$i]}/health; stop it first (or run: $0 stop)" >&2; exit 1
   fi
+  set_keys "$BASE_KEYS $k"
   # shellcheck disable=SC2086  # $c is a fixed command line, word splitting is intended
-  (cd "$d" && exec $c) >"$LOGS/$n.log" 2>&1 &
+  # values sit in argv for a few ms (ps -o command): fine on macOS (other uids cannot read it), would matter on Linux (/proc/<pid>/cmdline is world-readable)
+  (cd "$d" && exec env -i ${ENVARGS[@]+"${ENVARGS[@]}"} $c) >"$LOGS/$n.log" 2>&1 &
   pid=$!; CHILDREN+=("$pid")
   echo "$pid ${URLS[$i]##*:}" >> "$PIDS"
   end=$((SECONDS + WAIT_SECS))
