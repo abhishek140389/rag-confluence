@@ -201,7 +201,7 @@ Edit `.env` with your values:
 docker compose -f infra/docker-compose.yml up -d
 ```
 
-Postgres is now running on localhost:5432 (user `rag`, password `rag`, database `rag`). Check it:
+Postgres is now running on localhost:5432 (user `rag`, password `rag`, database `rag`). The port is published on 127.0.0.1 only, so other machines on your network cannot reach it: it holds your indexed page text and the password is the default `rag`. Check it:
 ```bash
 docker compose -f infra/docker-compose.yml exec pgvector pg_isready -U rag
 ```
