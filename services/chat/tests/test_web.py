@@ -435,7 +435,7 @@ const mk = (tagName) => ({ tagName, children: [], textContent: "", attrs: {},
   setAttribute(k, v) { this.attrs[k] = v; } });
 document.createElement = mk;
 document.createTextNode = (t) => ({ tagName: "#text", textContent: t, children: [] });
-const dump = (n) => ({ tag: n.tagName, text: n.textContent, start: n.start, href: n.href, tabIndex: n.tabIndex, attrs: n.attrs, kids: n.children.map(dump) });
+const dump = (n) => ({ tag: n.tagName, text: n.textContent, start: n.start, href: n.href, tabIndex: n.tabIndex, attrs: n.attrs, cls: n.className, kids: n.children.map(dump) });
 """
 
 
@@ -511,9 +511,9 @@ def test_title_links_to_first_safe_url_and_prints_no_unsafe_url(tmp_path):
 @needs_node
 def test_inline_marker_keeps_model_text_and_has_aria_label(tmp_path):
     body = INLINE
-    p = node_run(tmp_path, body, {"text": "see [01] now", "cites": [cite(1, "33", "Runbook", url=DEEP)]})
+    p = node_run(tmp_path, body, {"text": "see [01] now", "cites": [cite(1, "33", "Runbook", url=DEEP + "#H")]})
     a = [k for k in p["kids"] if k["tag"] == "a"][0]
-    assert a["text"] == "[01]" and a["href"] == DEEP and a["attrs"]["aria-label"] == "Source 1: Runbook"
+    assert a["text"] == "[01]" and a["href"] == DEEP + "#H" and a["attrs"]["aria-label"] == "Source 1: Runbook"
 
 
 @needs_node
@@ -539,12 +539,13 @@ def test_inline_marker_links_to_its_own_citation(tmp_path):
     p = node_run(tmp_path, INLINE, {"text": "x [2] y [1] z [3] w [9] v [1000] u [1,2]", "cites": cites})
     links = [(k["text"], k["href"]) for k in p["kids"] if k["tag"] == "a"]
     assert links == [("[2]", DEEP + "#B"), ("[1]", DEEP + "#A")]
-    assert "".join(k["text"] for k in p["kids"] if k["tag"] == "#text") == "x  y  z [3] w [9] v [1000] u [1,2]"
+    assert "".join(k["text"] for k in p["kids"] if k["tag"] == "#text") == "x  y  z  w [9] v [1000] u [1,2]"
+    assert [k["text"] for k in p["kids"] if k["tag"] == "span"] == ["[3]"]  # unsafe url: plain muted marker
 
 
 @needs_node
 def test_hostile_ns_and_page_ids_are_safe(tmp_path):
-    cites = [cite("__proto__", "__proto__", url=DEEP), cite("constructor", "constructor", url=DEEP), cite(1, "__proto__", url=DEEP)]
+    cites = [cite("__proto__", "__proto__", url=DEEP + "#a"), cite("constructor", "constructor", url=DEEP + "#b"), cite(1, "__proto__", url=DEEP + "#c")]
     p = node_run(tmp_path, INLINE, {"text": "[1] [999] __proto__ [constructor]", "cites": cites})
     assert [k["text"] for k in p["kids"] if k["tag"] == "a"] == ["[1]"]
     g = node_run(tmp_path, GROUP, cites)
@@ -659,7 +660,7 @@ def test_render_heading_code_block_and_inline_code(tmp_path):
     body = FAKE_DOM + """
     const root = mk('div'); lib.renderAnswer(root, input.text, lib.citeMap(input.cites)); console.log(JSON.stringify(dump(root)));"""
     text = "## Head [1]\n\nuse `f()` now\n\n```sh\necho '<img src=x onerror=1>' & <b>\n```"
-    root = node_run(tmp_path, body, {"text": text, "cites": [cite(1, "33", "Runbook")]})
+    root = node_run(tmp_path, body, {"text": text, "cites": [cite(1, "33", "Runbook", url=DEEP + "#H")]})
     h, p, pre = root["kids"]
     assert h["tag"] == "div" and h["attrs"] == {"role": "heading", "aria-level": "4"}
     assert [k["tag"] for k in h["kids"]] == ["#text", "a"] and h["kids"][1]["text"] == "[1]"
@@ -703,3 +704,76 @@ def test_code_css_uses_tokens_and_scrolls_inside_the_block():
     assert "overflow-x: auto" in pre and "white-space: pre" in pre and "max-width: 100%" in pre and "var(--fg)" in pre and "var(--line)" in pre
     assert "pre" in css and ".ans-h" in css
     assert not re.search(r"\.answer[^{]*(pre|code)[^{]*\{[^}]*#[0-9a-f]{3,6}", css)  # no hard-coded colours: dark mode follows the tokens
+
+
+def inline_kids(tmp_path, text, cites):
+    return node_run(tmp_path, INLINE, {"text": text, "cites": cites})["kids"]
+
+
+@needs_node
+def test_markers_to_one_plain_page_url_are_muted_spans_not_links(tmp_path):
+    cs = [cite(n, "33", "Runbook", url=DEEP) for n in (1, 2, 3)]
+    kids = inline_kids(tmp_path, "a [1] b [2] c [3] d [1] e [2]", cs)
+    marks = [k for k in kids if k["tag"] != "#text"]
+    assert [(k["tag"], k["text"], k["cls"]) for k in marks] == [("span", t, "cite") for t in ("[1]", "[2]", "[3]", "[1]", "[2]")]
+    assert all("href" not in k and k["attrs"] == {} and "tabIndex" not in k for k in marks)
+
+
+@needs_node
+def test_marker_with_fragment_url_stays_a_link_and_mixed_answers_split(tmp_path):
+    cs = [cite(1, "33", "T", url=DEEP), cite(2, "33", "T", url=DEEP + "#Rollback"), cite(3, "44", "T", url=DEEP + "#")]
+    kids = inline_kids(tmp_path, "[1] [2] [3]", cs)
+    marks = [k for k in kids if k["tag"] != "#text"]
+    assert [(k["tag"], k["text"]) for k in marks] == [("span", "[1]"), ("a", "[2]"), ("span", "[3]")]  # a bare # is not a section
+    assert marks[1]["href"] == DEEP + "#Rollback" and marks[1]["attrs"]["aria-label"] == "Source 2: T"
+
+
+@needs_node
+@pytest.mark.parametrize("bad", UNSAFE)
+def test_inline_marker_with_unsafe_url_is_plain_span_and_url_not_emitted(tmp_path, bad):
+    kids = inline_kids(tmp_path, "x [1]", [cite(1, "33", "T", url=bad + "#frag")])
+    assert (kids[1]["tag"], kids[1]["text"], kids[1]["cls"]) == ("span", "[1]", "cite")
+    assert bad not in json.dumps(kids) and "T" not in [v for k in kids for v in k.get("attrs", {}).values()]
+
+
+@needs_node
+def test_inline_marker_text_never_reaches_an_attribute_and_unknown_marker_is_literal(tmp_path):
+    kids = inline_kids(tmp_path, "[01] and [9]", [cite(1, "33", "Title", url=DEEP)])
+    assert [(k["tag"], k["text"]) for k in kids] == [("span", "[01]"), ("#text", " and "), ("#text", "[9]")]
+    assert kids[0]["attrs"] == {} and kids[0]["cls"] == "cite" and "cls" not in kids[2]
+
+
+@needs_node
+def test_plain_markers_work_inside_list_items_headings_and_beside_bold(tmp_path):
+    body = FAKE_DOM + "const root = mk('div'); lib.renderAnswer(root, input.text, lib.citeMap(input.cites)); console.log(JSON.stringify(dump(root)));"
+    root = node_run(tmp_path, body, {"text": "# H [1]\n\n- item [1]\n\n**b** [1]", "cites": [cite(1, "33", "T", url=DEEP)]})
+    h, ul, p = root["kids"]
+    assert [(k["tag"], k["text"]) for k in h["kids"]] == [("#text", "H "), ("span", "[1]")]
+    assert [(k["tag"], k["text"]) for k in ul["kids"][0]["kids"]] == [("#text", "item "), ("span", "[1]")]
+    assert [(k["tag"], k["text"]) for k in p["kids"]] == [("strong", "b"), ("#text", " "), ("span", "[1]")]
+
+
+def test_cite_css_is_muted_and_not_underlined():
+    css = (Path(web.__file__).parent / "static" / "app.css").read_text()
+    rule = re.search(r"\.cite\s*\{([^}]*)\}", css).group(1)
+    assert "font-size" in rule and "text-decoration: none" in rule
+    assert "var(--muted)" in rule and "color-mix" not in rule  # color-mix at 55% measured 3.75:1 in light mode
+
+
+def _lum(hex_):
+    ch = [int(hex_[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    ch = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in ch]
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+
+
+def _contrast(a, b):
+    hi, lo = sorted((_lum(a), _lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_muted_token_meets_wcag_aa_on_bg_in_light_and_dark():
+    css = (Path(web.__file__).parent / "static" / "app.css").read_text()
+    sets = re.findall(r"--bg:\s*(#[0-9a-fA-F]{6})\b[^}]*?--muted:\s*(#[0-9a-fA-F]{6})\b", css)
+    assert len(sets) == 2, "expected a light and a dark token set with plain 6-digit hex --bg and --muted"
+    for bg, muted in sets:
+        assert _contrast(muted, bg) >= 4.5, (muted, bg)

@@ -182,7 +182,7 @@ Edit `.env` with your values:
 | `ANSWER_URL` | URL of answer service | `http://127.0.0.1:8003` |
 | `CHAT_UI_URL` | URL of chat web UI | `http://127.0.0.1:8004` |
 | `ANSWER_MIN_SCORE` | Refusal threshold for reranker (only with `--mode hybrid+rerank`) | (leave blank) |
-| `ANSWER_TOP` | Max chunks to use for context (1-20) | `5` |
+| `ANSWER_TOP` | Max chunks to use for context (1-20) | `8` |
 | `ANSWER_MAX_TOKENS` | Max tokens in answer (1-4096) | `1024` |
 | `ANSWER_CONTEXT_CHARS` | Max chars of context to send to LLM | `12000` |
 | `ANSWER_RETRIEVE_TIMEOUT_S` | Timeout for retrieve service (seconds) | `60` |
@@ -299,7 +299,7 @@ Reason: no page matched the question well enough | the pages found do not contai
 ```
 
 ### Sources format
-- `[n]` is the rank (1-5 by default, set `ANSWER_TOP` to change)
+- `[n]` is the rank (1-8 by default, set `ANSWER_TOP` to change)
 - Page numbers are deduplicated by first appearance
 - Title is always the page title (not the section heading)
 - URL is always the page URL (not a link to the specific section)

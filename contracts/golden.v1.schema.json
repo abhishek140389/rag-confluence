@@ -6,9 +6,9 @@
   "required": ["id", "question", "expected_page_ids"],
   "additionalProperties": false,
   "properties": {
-    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$"},
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"},
     "question": {"type": "string", "minLength": 5},
-    "expected_page_ids": {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+$"}, "minItems": 1, "uniqueItems": true},
+    "expected_page_ids": {"type": "array", "items": {"type": "string", "pattern": "^[0-9]+(?![\\s\\S])"}, "minItems": 1, "uniqueItems": true},
     "notes": {"type": "string"}
   }
 }

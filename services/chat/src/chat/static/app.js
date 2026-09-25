@@ -172,6 +172,18 @@ function markerNode(text, url, label) {
   return href ? linkNode(href, text, label) : document.createTextNode(text);
 }
 
+function inlineMarker(text, url, label) {
+  // Inline [n]: a link only when it leads somewhere more specific than the page top (safe url WITH a #fragment).
+  // Otherwise a muted plain span, so an answer citing one page 14 times is not 14 links to the same place.
+  // The Sources list is how a user opens the page.
+  const href = url === undefined ? null : safeHref(url);
+  if (href && new URL(href).hash.length > 1) return linkNode(href, text, label);
+  const s = document.createElement("span");
+  s.className = "cite";
+  s.textContent = text;
+  return s;
+}
+
 function appendInline(parent, parts, cites) {
   parts.forEach((p) => {
     if (p.code) {
@@ -180,7 +192,7 @@ function appendInline(parent, parts, cites) {
       parent.appendChild(c);
     } else if (p.t === "cite") {
       const c = cites.get(p.n);
-      parent.appendChild(markerNode(p.raw, c && c.url, c && "Source " + p.n + ": " + c.title));
+      parent.appendChild(c ? inlineMarker(p.raw, c.url, "Source " + p.n + ": " + c.title) : document.createTextNode(p.raw));
     } else if (p.bold) {
       const b = document.createElement("strong");
       b.textContent = p.text;

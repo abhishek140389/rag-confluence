@@ -7,13 +7,13 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {"const": 2},
-    "id": {"type": "string", "pattern": "^att[0-9]+$"},
-    "page_id": {"type": "string", "pattern": "^[0-9]+$"},
+    "id": {"type": "string", "pattern": "^att[0-9]+(?![\\s\\S])"},
+    "page_id": {"type": "string", "pattern": "^[0-9]+(?![\\s\\S])"},
     "title": {"type": "string", "minLength": 1},
     "media_type": {"type": "string", "minLength": 1},
     "version": {"type": "integer", "minimum": 1},
-    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])"},
+    "fingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])"},
     "truncated": {"type": "boolean"},
     "sections": {
       "type": "array",

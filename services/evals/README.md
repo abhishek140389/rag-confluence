@@ -8,7 +8,7 @@ Scores retrieval and answers. Pure and deterministic: reads contract-defined fil
 
 Run (from repo root, DATA_DIR defaults to `data`):
 - `uv run --package rag-evals python -m evals check`: golden vs corpus (duplicate ids, expected pages missing from `data/chunks` or with no chunks, invalid answer_golden.jsonl). Exit 1 on problems.
-- `uv run --package rag-evals python -m evals score [--k 5] [--min-recall 0.85]`: prints misses and `eval questions=N recall@5=... mrr=... PASS|FAIL`, writes `data/evals/report.json`. Exit 0 pass, 1 below threshold, 2 unusable input (missing file, bad line, question without result, result without question, empty golden set).
+- `uv run --package rag-evals python -m evals score [--k 5] [--min-recall 0.85]`: prints misses and `eval questions=N recall@5=... mrr=... PASS|FAIL`, writes `data/evals/report.json`. Flag ranges: `--k` integer >= 1; `--min-recall`, `--min-answered`, `--min-citation`, `--min-refused` finite, 0 to 1 (else exit 2, nothing written). Exit 0 pass, 1 below threshold, 2 unusable input (missing file, bad line, question without result, result without question, empty golden set).
 
 After every retrieval or chunking change: run `score` and record the recall@5 and MRR before and after the change, so the effect is measured.
 

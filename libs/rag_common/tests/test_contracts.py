@@ -1,11 +1,13 @@
 """Example validation for the 8 answer-stage contracts: one valid record passes, each named negative fails,
 and additionalProperties:false is enforced at every object level."""
 import copy
+import json
+import re
 
 import pytest
 from jsonschema import ValidationError
 
-from rag_common import check
+from rag_common import check, contracts_dir
 
 HIT = {"chunk_id": "1:0:0", "page_id": "1", "score": 0.5, "title": "T", "url": "https://x/1",
        "heading_path": ["T"], "text": "body"}
@@ -163,3 +165,47 @@ def test_answered_requires_model_id():
 def test_golden_id_max_64():
     check({**GOOD["answer_golden.v1"], "id": "a" * 64}, "answer_golden.v1")
     bad("answer_golden.v1", lambda r: r.update(id="a" * 65))
+
+
+# Older contracts: `$` in a pattern accepts one trailing newline under Python re, so they end in (?![\s\S]).
+SHA = "a" * 64
+OLD = ("raw_page.v1", "parsed_page.v1", "chunk.v1", "raw_attachment.v1", "extracted_attachment.v1",
+       "extracted_attachment.v2", "golden.v1", "retrieval_result.v1")
+
+
+def _patterns(schema, path=""):
+    """Yield (json path, pattern) for every `pattern` string in a schema."""
+    if isinstance(schema, dict):
+        if isinstance(schema.get("pattern"), str):
+            yield path, schema["pattern"]
+        for k, v in schema.items():
+            yield from _patterns(v, f"{path}/{k}")
+    elif isinstance(schema, list):
+        for i, v in enumerate(schema):
+            yield from _patterns(v, f"{path}/{i}")
+
+
+def _sample(pattern):
+    if "att" in pattern:
+        return "att1"
+    return SHA if "{64}" in pattern else ("a-1" if "A-Za-z" in pattern else "123")
+
+
+@pytest.mark.parametrize("name", OLD)
+def test_older_patterns_reject_trailing_newline(name):
+    """Every pattern in the older contracts: the plain value matches, the same value plus \\n does not."""
+    schema = json.loads((contracts_dir() / f"{name}.schema.json").read_text())
+    pats = list(_patterns(schema))
+    assert pats
+    for path, p in pats:
+        v = _sample(p)
+        assert re.search(p, v), (name, path, p)
+        assert not re.search(p, v + "\n"), (name, path, p)
+
+
+def test_no_contract_pattern_ends_in_dollar():
+    """Guard for every contract file, present and future: a trailing `$` lets a final newline through."""
+    bad_ones = [f"{f.name}{path}: {p}" for f in sorted(contracts_dir().glob("*.schema.json"))
+                for path, p in _patterns(json.loads(f.read_text()))
+                if re.search(r"(?<!\\)\$$", p)]
+    assert not bad_ones, "pattern ends in $ (use (?![\\s\\S])): " + "; ".join(bad_ones)

@@ -212,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.k < 1:
         ap.error("--k must be at least 1")
-    for flag in ("min_answered", "min_citation", "min_refused"):
+    for flag in ("min_recall", "min_answered", "min_citation", "min_refused"):
         if not (math.isfinite(v := getattr(a, flag)) and 0 <= v <= 1):  # nan would make every gate pass
             ap.error(f"--{flag.replace('_', '-')} must be a number between 0 and 1")
     d = a.data_dir

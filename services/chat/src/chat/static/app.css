@@ -53,3 +53,4 @@ button:disabled { opacity: .6; cursor: progress; }
 li { margin-bottom: .5rem; overflow-wrap: anywhere; }
 a { color: var(--accent); }
 [hidden] { display: none !important; }
+.answer .cite { font-size: .8em; line-height: 1; text-decoration: none; color: var(--muted); }
