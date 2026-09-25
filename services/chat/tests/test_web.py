@@ -408,7 +408,7 @@ def test_parse_list_continues_across_blank_lines_and_keeps_start(tmp_path):
 
 @needs_node
 def test_parse_html_and_unsupported_syntax_stay_literal(tmp_path):
-    for text in ("<img src=x onerror=alert(1)> and <script>alert(1)</script>", "# heading", "`code`", "*italic*",
+    for text in ("<img src=x onerror=alert(1)> and <script>alert(1)</script>", "*italic*",
                  "[link](http://evil.test)", "![i](http://evil.test/x.png)", "-no space", "1.no space"):
         b = blocks(tmp_path, text)
         assert len(b) == 1 and b[0]["type"] == "p" and flat(b[0]["lines"][0]) == text and not b[0]["lines"][0][0]["bold"]
@@ -435,7 +435,7 @@ const mk = (tagName) => ({ tagName, children: [], textContent: "", attrs: {},
   setAttribute(k, v) { this.attrs[k] = v; } });
 document.createElement = mk;
 document.createTextNode = (t) => ({ tagName: "#text", textContent: t, children: [] });
-const dump = (n) => ({ tag: n.tagName, text: n.textContent, start: n.start, href: n.href, attrs: n.attrs, kids: n.children.map(dump) });
+const dump = (n) => ({ tag: n.tagName, text: n.textContent, start: n.start, href: n.href, tabIndex: n.tabIndex, attrs: n.attrs, kids: n.children.map(dump) });
 """
 
 
@@ -477,11 +477,11 @@ def test_grouped_entry_with_different_urls_renders_one_link_per_marker(tmp_path)
     body = FAKE_DOM + """
     const li = lib.sourceItem(lib.groupSources(input)[0]);
     console.log(JSON.stringify(dump(li)));"""
-    cs = [cite(3, "33", "Author", url=DEEP + "#Author-Rollback"), cite(4, "33", "Author", url=DEEP + "#Author-Preflight")]
+    cs = [cite(3, "33", "Author", url=DEEP + "#Rollback"), cite(4, "33", "Author", url=DEEP + "#Preflight")]
     kids = node_run(tmp_path, body, cs)["kids"]
     links = [k for k in kids if k["tag"] == "a"]
     assert [(k["text"], k["href"]) for k in links] == [
-        ("[3]", DEEP + "#Author-Rollback"), ("[4]", DEEP + "#Author-Preflight"), ("Author", DEEP + "#Author-Rollback")]
+        ("[3]", DEEP + "#Rollback"), ("[4]", DEEP + "#Preflight"), ("Author", DEEP + "#Rollback")]
     assert [k["attrs"]["aria-label"] for k in links[:2]] == ["Source 3: Author", "Source 4: Author"]
     assert "aria-label" not in links[2]["attrs"]
     assert [k["text"] for k in kids if k["tag"] == "#text"] == [" ", " "]  # separator between markers, then before the title
@@ -590,3 +590,116 @@ def test_refusal_wording_is_friendly_and_served_to_the_page():
     page = web.build_assets("")["/"][0].decode()
     meta = _h.unescape(re.search(r'<meta name="texts" content="([^"]*)"', page).group(1))
     assert json.loads(meta) == {"refusal": REFUSAL, "reasons": REASONS}
+
+
+def only_text(parts):
+    return [p["text"] for p in parts]
+
+
+@needs_node
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6])
+def test_parse_heading_levels(tmp_path, n):
+    b = blocks(tmp_path, "#" * n + " Title **b** [2]")
+    assert len(b) == 1 and b[0]["type"] == "h" and b[0]["level"] == n
+    assert [p.get("t") or p["bold"] for p in b[0]["parts"]] == [False, True, False, "cite"] and b[0]["parts"][1]["text"] == "b"
+
+
+@needs_node
+@pytest.mark.parametrize("text", ["####### seven", "#nospace", "#", "# ", "#   ", " # indented", "#\ttab"])
+def test_parse_heading_lookalikes_stay_literal(tmp_path, text):
+    b = blocks(tmp_path, text)
+    assert len(b) == 1 and b[0]["type"] == "p" and flat(b[0]["lines"][0]) == text
+
+
+@needs_node
+def test_heading_ends_paragraph_and_list(tmp_path):
+    b = blocks(tmp_path, "para\n# H\nnext\n1. a\n## H2\n2. b")
+    assert [x["type"] for x in b] == ["p", "h", "p", "ol", "h", "ol"]
+
+
+@needs_node
+def test_parse_fenced_code(tmp_path):
+    b = blocks(tmp_path, "before\n```bash\nls <a> & [1]\n\n  **x** # not heading\n```\nafter")
+    assert [x["type"] for x in b] == ["p", "code", "p"]
+    assert b[1] == {"type": "code", "text": "ls <a> & [1]\n\n  **x** # not heading"}
+    assert blocks(tmp_path, "```\n```") == [{"type": "code", "text": ""}]
+    assert blocks(tmp_path, "```c++\na\n```")[0]["text"] == "a"
+    assert blocks(tmp_path, "```\r\na\r\n```")[0]["text"] == "a"
+
+
+@needs_node
+def test_unclosed_fence_makes_the_rest_code(tmp_path):
+    b = blocks(tmp_path, "intro\n```sh\nrm x\n# not a heading\n- not a list")
+    assert [x["type"] for x in b] == ["p", "code"] and b[1]["text"] == "rm x\n# not a heading\n- not a list"
+
+
+@needs_node
+@pytest.mark.parametrize("text", ["```` x", "``` js", "```waytoolonglanguagename1", "```a b", " ```", "``", "`"])
+def test_fence_lookalikes_stay_literal(tmp_path, text):
+    b = blocks(tmp_path, text)
+    assert len(b) == 1 and b[0]["type"] == "p" and flat(b[0]["lines"][0]) == text
+
+
+@needs_node
+def test_parse_inline_code(tmp_path):
+    def parts(t):
+        return blocks(tmp_path, t)[0]["lines"][0]
+    p = parts("run `a **b** [1] <i>` then **bold** [2]")
+    assert p[1] == {"text": "a **b** [1] <i>", "code": True}
+    assert any(x.get("bold") and x["text"] == "bold" for x in p) and any(x.get("t") == "cite" and x["n"] == 2 for x in p)
+    assert not any(x.get("t") == "cite" and x["n"] == 1 for x in p)
+    for lit in ("`", "``", "a ` b", "`unmatched", "x `` y", "`a``b`", "``code``", "``z"):
+        assert not any(x.get("code") for x in parts(lit)), lit
+        assert flat(parts(lit)) == lit
+    assert [x for x in parts("`a` `b`") if x.get("code")] == [{"text": "a", "code": True}, {"text": "b", "code": True}]
+
+
+@needs_node
+def test_render_heading_code_block_and_inline_code(tmp_path):
+    body = FAKE_DOM + """
+    const root = mk('div'); lib.renderAnswer(root, input.text, lib.citeMap(input.cites)); console.log(JSON.stringify(dump(root)));"""
+    text = "## Head [1]\n\nuse `f()` now\n\n```sh\necho '<img src=x onerror=1>' & <b>\n```"
+    root = node_run(tmp_path, body, {"text": text, "cites": [cite(1, "33", "Runbook")]})
+    h, p, pre = root["kids"]
+    assert h["tag"] == "div" and h["attrs"] == {"role": "heading", "aria-level": "4"}
+    assert [k["tag"] for k in h["kids"]] == ["#text", "a"] and h["kids"][1]["text"] == "[1]"
+    assert [k["tag"] for k in p["kids"]] == ["#text", "code", "#text"] and p["kids"][1]["text"] == "f()"
+    assert pre["tag"] == "pre" and pre["tabIndex"] == 0 and pre["attrs"] == {"aria-label": "Code"} and len(pre["kids"]) == 1
+    code = pre["kids"][0]
+    assert code["tag"] == "code" and code["attrs"] == {} and code["kids"] == []
+    assert code["text"] == "echo '<img src=x onerror=1>' & <b>"
+    assert "sh" not in json.dumps([pre["attrs"], code["attrs"]])
+
+
+@needs_node
+def test_heading_level_maps_to_aria_level_capped_at_six(tmp_path):
+    body = FAKE_DOM + "const root = mk('div'); lib.renderAnswer(root, input); console.log(JSON.stringify(dump(root).kids.map((k) => k.attrs['aria-level'])));"
+    assert node_run(tmp_path, body, "# a\n## b\n### c\n#### d\n##### e\n###### f") == ["3", "4", "5", "6", "6", "6"]
+
+
+@needs_node
+@pytest.mark.parametrize("unit", ["`", "`a", "`a``", "``a`", "```\n", "```\ntext\n", "# ", "#", "```\nx\n```\ny\n", "`[1]`**", "`" + "[1]"])
+def test_code_and_heading_parsing_is_linear(tmp_path, unit):
+    body = """
+    const time = (n) => { const t = process.hrtime.bigint(); lib.parseAnswer(input.repeat(n)); return Number(process.hrtime.bigint() - t) / 1e6; };
+    time(1000);
+    const small = Math.max(time(200000 / input.length), 1), big = time(800000 / input.length);
+    console.log(JSON.stringify({ small, big }));
+    """
+    t = node_run(tmp_path, body, unit)
+    assert t["big"] < 1500 and t["big"] / t["small"] < 8, t
+
+
+@needs_node
+def test_huge_single_lines_do_not_overflow_the_stack(tmp_path):
+    body = """lib.parseAnswer("`" + "[1]".repeat(200000) + "` " + "[1]".repeat(200000)); lib.parseAnswer("`".repeat(200000));
+    console.log("[]");"""
+    node_run(tmp_path, body, None)
+
+
+def test_code_css_uses_tokens_and_scrolls_inside_the_block():
+    css = (Path(web.__file__).parent / "static" / "app.css").read_text()
+    pre = re.search(r"\.answer pre \{([^}]*)\}", css).group(1)
+    assert "overflow-x: auto" in pre and "white-space: pre" in pre and "max-width: 100%" in pre and "var(--fg)" in pre and "var(--line)" in pre
+    assert "pre" in css and ".ans-h" in css
+    assert not re.search(r"\.answer[^{]*(pre|code)[^{]*\{[^}]*#[0-9a-f]{3,6}", css)  # no hard-coded colours: dark mode follows the tokens
