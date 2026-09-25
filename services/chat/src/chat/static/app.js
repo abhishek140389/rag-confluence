@@ -29,14 +29,32 @@ function groupSources(citations) {
   const pages = new Map();
   citations.forEach((c) => {
     const key = c.page_id || c.url;
-    if (!pages.has(key)) pages.set(key, { markers: [], title: c.title, url: c.url });
+    if (!pages.has(key)) pages.set(key, { markers: [], urls: [], title: c.title, url: c.url });
     pages.get(key).markers.push(c.n);
+    pages.get(key).urls.push(c.url); // one url per marker: citations of one page can deep-link to different headings
+
   });
   return Array.from(pages.values());
 }
 
+const CITE = /\[(\d{1,3})\]/g; // [1] to [999] only; [1,2], [a], [ 1 ], [1000] stay literal
+
+function pushLit(out, s) {
+  // Plain text, with each [n] split out as {t:"cite", n}. One regex pass, linear.
+  let last = 0;
+  CITE.lastIndex = 0;
+  let m;
+  while ((m = CITE.exec(s)) !== null) {
+    if (m.index > last) out.push({ text: s.slice(last, m.index), bold: false });
+    out.push({ t: "cite", n: parseInt(m[1], 10), raw: m[0] }); // raw keeps the model's exact text, e.g. [01]
+    last = m.index + m[0].length;
+  }
+  if (last < s.length) out.push({ text: s.slice(last), bold: false });
+}
+
 function parseInline(line) {
   // **bold** within one line; an unmatched or empty ** stays literal. Linear: each indexOf resumes where the last stopped.
+  // [n] markers outside bold become {t:"cite", n} nodes; renderAnswer decides whether they link.
   const out = [];
   let i = 0;
   let lit = "";
@@ -47,13 +65,13 @@ function parseInline(line) {
     if (close < 0) break;
     if (!line.slice(open + 2, close).trim()) { lit += line.slice(i, close + 2); i = close + 2; continue; }
     lit += line.slice(i, open);
-    if (lit) out.push({ text: lit, bold: false });
+    if (lit) pushLit(out, lit);
     lit = "";
     out.push({ text: line.slice(open + 2, close), bold: true });
     i = close + 2;
   }
   lit += line.slice(i);
-  if (lit) out.push({ text: lit, bold: false });
+  if (lit) pushLit(out, lit);
   return out;
 }
 
@@ -91,9 +109,32 @@ function parseAnswer(text) {
   return blocks;
 }
 
-function appendInline(parent, parts) {
+function citeMap(citations) {
+  // n -> {url, title} (first one wins). A Map, so hostile keys such as "__proto__" are ordinary keys.
+  const m = new Map();
+  citations.forEach((c) => { if (!m.has(c.n)) m.set(c.n, { url: c.url, title: c.title }); });
+  return m;
+}
+
+function linkNode(href, text, label) {
+  const a = document.createElement("a");
+  a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = text;
+  if (label) a.setAttribute("aria-label", label);
+  return a;
+}
+
+function markerNode(text, url, label) {
+  // A marker as a new-tab link when the url passes safeHref, else plain text. label = accessible name.
+  const href = url === undefined ? null : safeHref(url);
+  return href ? linkNode(href, text, label) : document.createTextNode(text);
+}
+
+function appendInline(parent, parts, cites) {
   parts.forEach((p) => {
-    if (p.bold) {
+    if (p.t === "cite") {
+      const c = cites.get(p.n);
+      parent.appendChild(markerNode(p.raw, c && c.url, c && "Source " + p.n + ": " + c.title));
+    } else if (p.bold) {
       const b = document.createElement("strong");
       b.textContent = p.text;
       parent.appendChild(b);
@@ -103,14 +144,14 @@ function appendInline(parent, parts) {
   });
 }
 
-function renderAnswer(container, text) {
+function renderAnswer(container, text, cites = new Map()) {
   container.replaceChildren();
   parseAnswer(text).forEach((blk) => {
     if (blk.type === "p") {
       const p = document.createElement("p");
       blk.lines.forEach((parts, i) => {
         if (i) p.appendChild(document.createElement("br"));
-        appendInline(p, parts);
+        appendInline(p, parts, cites);
       });
       container.appendChild(p);
       return;
@@ -119,7 +160,7 @@ function renderAnswer(container, text) {
     if (blk.type === "ol" && blk.start !== 1) list.start = blk.start;
     blk.items.forEach((parts) => {
       const li = document.createElement("li");
-      appendInline(li, parts);
+      appendInline(li, parts, cites);
       list.appendChild(li);
     });
     container.appendChild(list);
@@ -127,16 +168,21 @@ function renderAnswer(container, text) {
 }
 
 function sourceItem(g) {
+  // Each marker links to its own citation url (deep link); the title links to the first SAFE url of the page.
+  // Markers sharing one url become a single link (one tab stop). No url is ever printed as text.
   const li = document.createElement("li");
-  const label = g.markers.map((n) => "[" + n + "]").join("") + " " + g.title;
-  const href = safeHref(g.url);
-  if (href) {
-    const a = document.createElement("a");
-    a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = label;
-    li.appendChild(a);
+  const name = (ns) => (ns.length > 1 ? "Sources " : "Source ") + ns.join(", ") + ": " + g.title;
+  if (g.urls.every((u) => u === g.urls[0])) {
+    li.appendChild(markerNode(g.markers.map((n) => "[" + n + "]").join(""), g.urls[0], name(g.markers)));
   } else {
-    li.appendChild(document.createTextNode(label + " (" + g.url + ")"));
+    g.markers.forEach((n, i) => {
+      if (i) li.appendChild(document.createTextNode(" "));
+      li.appendChild(markerNode("[" + n + "]", g.urls[i], name([n])));
+    });
   }
+  li.appendChild(document.createTextNode(" "));
+  const href = g.urls.map(safeHref).find(Boolean) || null;
+  li.appendChild(href ? linkNode(href, g.title) : document.createTextNode(g.title));
   return li;
 }
 
@@ -149,12 +195,12 @@ function show(resp) {
   const refused = resp.refused;
   $("refusal").hidden = !refused;
   if (refused) $("refusal").textContent = texts.refusal + " " + reasonText(resp);
-  if (refused) $("answer").replaceChildren(); else renderAnswer($("answer"), resp.answer);
+  if (refused) $("answer").replaceChildren(); else renderAnswer($("answer"), resp.answer, citeMap(resp.citations || []));
   const list = $("source-list");
   list.replaceChildren();
   if (!refused) groupSources(resp.citations).forEach((g) => list.appendChild(sourceItem(g)));
   $("sources").hidden = refused;
-  $("status").textContent = refused ? "No answer. " + reasonText(resp) : "Answer ready.";
+  $("status").textContent = refused ? "No answer." : "Answer ready.";
   $("meta").textContent = "request " + resp.request_id + (resp.model_id ? " · model " + resp.model_id : "");
 }
 
@@ -190,4 +236,4 @@ $("form").addEventListener("submit", (e) => { e.preventDefault(); if (!$("ask").
 $("q").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $("form").requestSubmit(); }
 });
-if (typeof module !== "undefined") module.exports = { safeHref, groupSources, parseAnswer, renderAnswer, sourceItem };
+if (typeof module !== "undefined") module.exports = { safeHref, groupSources, parseAnswer, renderAnswer, sourceItem, citeMap };

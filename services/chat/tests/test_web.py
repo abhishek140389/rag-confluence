@@ -348,7 +348,8 @@ def test_group_sources_edge_cases(tmp_path):
 @needs_node
 def test_web_and_cli_group_sources_identically(tmp_path):
     from chat.__main__ import render
-    cs = [cite(2, "22", "B"), cite(3, "11", "A"), cite(4, "22", "B"), cite(5, "33", "C"), cite(6, "11", "A")]
+    cs = [cite(2, "22", "B", url="https://wiki.example.test/p/22#B-One"), cite(3, "11", "A"),
+          cite(4, "22", "B", url="https://wiki.example.test/p/22#B-Two"), cite(5, "33", "C"), cite(6, "11", "A")]
     web_lines = [f"{''.join(f'[{n}]' for n in g['markers'])} {g['title']} - {g['url']}"
                  for g in node_run(tmp_path, GROUP, cs)]
     resp = {"answer": "a", "refused": False, "citations": cs}
@@ -360,7 +361,7 @@ def blocks(tmp_path, text):
 
 
 def flat(parts):
-    return "".join(p["text"] for p in parts)
+    return "".join(f"[{p['n']}]" if p.get("t") == "cite" else p["text"] for p in parts)
 
 
 @needs_node
@@ -414,7 +415,7 @@ def test_parse_html_and_unsupported_syntax_stay_literal(tmp_path):
 
 
 @needs_node
-@pytest.mark.parametrize("unit", ["*", "**a", "** ", "- **x\n", "1. ", "**a\n\n"])
+@pytest.mark.parametrize("unit", ["*", "**a", "** ", "- **x\n", "1. ", "**a\n\n", "[1]", "[", "**[1]"])
 def test_parse_adversarial_input_is_linear(tmp_path, unit):
     # Input is built inside node so it can be large; a quadratic parser takes seconds at 800k characters.
     body = """
@@ -434,7 +435,7 @@ const mk = (tagName) => ({ tagName, children: [], textContent: "", attrs: {},
   setAttribute(k, v) { this.attrs[k] = v; } });
 document.createElement = mk;
 document.createTextNode = (t) => ({ tagName: "#text", textContent: t, children: [] });
-const dump = (n) => ({ tag: n.tagName, text: n.textContent, start: n.start, href: n.href, kids: n.children.map(dump) });
+const dump = (n) => ({ tag: n.tagName, text: n.textContent, start: n.start, href: n.href, attrs: n.attrs, kids: n.children.map(dump) });
 """
 
 
@@ -456,8 +457,109 @@ def test_grouped_sources_render_one_entry_per_page(tmp_path):
     console.log(JSON.stringify(dump(ul)));"""
     out = node_run(tmp_path, body, [cite(3, "33", "Author"), cite(4, "33", "Author"), cite(5, "55", "Other")])
     assert len(out["kids"]) == 2
-    link = out["kids"][0]["kids"][0]
-    assert link["tag"] == "a" and link["text"] == "[3][4] Author" and link["href"].endswith("/p/33")
+    first = out["kids"][0]["kids"]
+    assert [k["text"] for k in first if k["tag"] == "a"] == ["[3][4]", "Author"]  # same url: one link, one tab stop
+    assert all(k["href"].endswith("/p/33") for k in first if k["tag"] == "a")
+
+
+def test_status_line_does_not_repeat_the_refusal_reason():
+    js = (Path(web.__file__).parent / "static" / "app.js").read_text()
+    assert '? "No answer." : "Answer ready."' in js
+    assert '"No answer. "' not in js
+
+
+DEEP = "https://wiki.example.test/p/33"
+UNSAFE = ["javascript:alert(1)", "https://evil.example.test/x", "not a url"]
+
+
+@needs_node
+def test_grouped_entry_with_different_urls_renders_one_link_per_marker(tmp_path):
+    body = FAKE_DOM + """
+    const li = lib.sourceItem(lib.groupSources(input)[0]);
+    console.log(JSON.stringify(dump(li)));"""
+    cs = [cite(3, "33", "Author", url=DEEP + "#Author-Rollback"), cite(4, "33", "Author", url=DEEP + "#Author-Preflight")]
+    kids = node_run(tmp_path, body, cs)["kids"]
+    links = [k for k in kids if k["tag"] == "a"]
+    assert [(k["text"], k["href"]) for k in links] == [
+        ("[3]", DEEP + "#Author-Rollback"), ("[4]", DEEP + "#Author-Preflight"), ("Author", DEEP + "#Author-Rollback")]
+    assert [k["attrs"]["aria-label"] for k in links[:2]] == ["Source 3: Author", "Source 4: Author"]
+    assert "aria-label" not in links[2]["attrs"]
+    assert [k["text"] for k in kids if k["tag"] == "#text"] == [" ", " "]  # separator between markers, then before the title
+
+
+@needs_node
+@pytest.mark.parametrize("bad", UNSAFE)
+def test_marker_with_unsafe_url_is_plain_text(tmp_path, bad):
+    body = FAKE_DOM + """
+    const li = lib.sourceItem(lib.groupSources(input)[0]);
+    console.log(JSON.stringify(dump(li)));"""
+    kids = node_run(tmp_path, body, [cite(3, "33", "T", url=DEEP), cite(4, "33", "T", url=bad)])["kids"]
+    assert [(k["tag"], k["text"]) for k in kids[:3]] == [("a", "[3]"), ("#text", " "), ("#text", "[4]")]
+    assert bad not in json.dumps(kids)
+
+
+@needs_node
+def test_title_links_to_first_safe_url_and_prints_no_unsafe_url(tmp_path):
+    body = FAKE_DOM + "console.log(JSON.stringify(dump(lib.sourceItem(lib.groupSources(input)[0]))));"
+    kids = node_run(tmp_path, body, [cite(3, "33", "T", url="javascript:x"), cite(4, "33", "T", url=DEEP + "#Deep")])["kids"]
+    assert [(k["tag"], k["text"]) for k in kids if k["tag"] != "#text"] == [("a", "[4]"), ("a", "T")]
+    assert kids[-1]["href"] == DEEP + "#Deep" and "javascript" not in json.dumps(kids)
+    all_bad = node_run(tmp_path, body, [cite(3, "33", "T", url="javascript:x")])["kids"]
+    assert [k["tag"] for k in all_bad] == ["#text"] * 3 and "javascript" not in json.dumps(all_bad)
+
+
+@needs_node
+def test_inline_marker_keeps_model_text_and_has_aria_label(tmp_path):
+    body = INLINE
+    p = node_run(tmp_path, body, {"text": "see [01] now", "cites": [cite(1, "33", "Runbook", url=DEEP)]})
+    a = [k for k in p["kids"] if k["tag"] == "a"][0]
+    assert a["text"] == "[01]" and a["href"] == DEEP and a["attrs"]["aria-label"] == "Source 1: Runbook"
+
+
+@needs_node
+def test_parse_cite_nodes_only_for_one_to_three_digits(tmp_path):
+    def nodes(t):
+        return blocks(tmp_path, t)[0]["lines"][0]
+    assert nodes("a [1] b [23]") == [{"text": "a ", "bold": False}, {"t": "cite", "n": 1, "raw": "[1]"},
+                                     {"text": " b ", "bold": False}, {"t": "cite", "n": 23, "raw": "[23]"}]
+    for lit in ("[1000]", "[1,2]", "[a]", "[ 1 ]", "[]", "[1", "1]"):
+        assert nodes("x " + lit) == [{"text": "x " + lit, "bold": False}], lit
+    b = nodes("**bold [1]** [2]")
+    assert b[0] == {"text": "bold [1]", "bold": True} and b[1]["text"] == " " and b[2] == {"t": "cite", "n": 2, "raw": "[2]"}
+
+
+INLINE = FAKE_DOM + """
+const root = mk('div'); lib.renderAnswer(root, input.text, lib.citeMap(input.cites));
+console.log(JSON.stringify(dump(root.children[0])));"""
+
+
+@needs_node
+def test_inline_marker_links_to_its_own_citation(tmp_path):
+    cites = [cite(1, "33", url=DEEP + "#A"), cite(2, "33", url=DEEP + "#B"), cite(3, "44", url=UNSAFE[0])]
+    p = node_run(tmp_path, INLINE, {"text": "x [2] y [1] z [3] w [9] v [1000] u [1,2]", "cites": cites})
+    links = [(k["text"], k["href"]) for k in p["kids"] if k["tag"] == "a"]
+    assert links == [("[2]", DEEP + "#B"), ("[1]", DEEP + "#A")]
+    assert "".join(k["text"] for k in p["kids"] if k["tag"] == "#text") == "x  y  z [3] w [9] v [1000] u [1,2]"
+
+
+@needs_node
+def test_hostile_ns_and_page_ids_are_safe(tmp_path):
+    cites = [cite("__proto__", "__proto__", url=DEEP), cite("constructor", "constructor", url=DEEP), cite(1, "__proto__", url=DEEP)]
+    p = node_run(tmp_path, INLINE, {"text": "[1] [999] __proto__ [constructor]", "cites": cites})
+    assert [k["text"] for k in p["kids"] if k["tag"] == "a"] == ["[1]"]
+    g = node_run(tmp_path, GROUP, cites)
+    assert [x["markers"] for x in g] == [["__proto__", 1], ["constructor"]]
+
+
+@needs_node
+def test_cite_parsing_is_linear(tmp_path):
+    body = """
+    const time = (n) => { const t = process.hrtime.bigint(); lib.parseAnswer("[1]".repeat(n) + "[".repeat(n) + "[1".repeat(n)); return Number(process.hrtime.bigint() - t) / 1e6; };
+    time(1000);
+    const small = Math.max(time(50000), 1), big = time(200000);
+    console.log(JSON.stringify({ small, big }));"""
+    t = node_run(tmp_path, body, None)
+    assert t["big"] < 1500 and t["big"] / t["small"] < 8, t
 
 
 @needs_node

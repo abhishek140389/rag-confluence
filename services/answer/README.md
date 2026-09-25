@@ -33,3 +33,13 @@ answer turns a question into an answer or a refusal by (1) calling `retrieve POS
 Test: `cd services/answer && uv run pytest` (fakes for retrieve and llm, no network).
 
 Known gaps: No `truncated` flag in answer_response (extracted_attachment.v2 has it, but chunk.v1 doesn't); cite heading path needs answer_response.v2. Citation heading and `truncated` flag require contract bumps; left as intentional gaps.
+
+## Deep links
+A citation's `url` gets a Confluence heading fragment so a click lands on the section, not the page top (`src/answer/anchors.py`, used where citations are built; the `answer_response.v1` shape is unchanged, `url` is still a string).
+- Algorithm (measured on the live site): id = page title and heading text, each with spaces removed, joined by `-`; nested headings use only the last (most specific) heading. Then percent-encoded except letters, digits and `-._~:()`. Example shape: `.../pages/1/My+Page#MyPage-Setup`.
+- Computed from the retrieved hit's own `heading_path`, never from model text. A hostile heading is inert: it only ever sits after `#`, encoded.
+- No fragment when: `heading_path` is only the page title, the chunk is an attachment chunk (`page_id:att..:section:chunk`), the heading is empty or holds a `[REDACTED:` marker, or the url already has a fragment.
+- Limits: the fragment only matches while the page's headings are unchanged since indexing. A stale or wrong fragment still opens the page (top). Repeated identical headings on one page share an id, so they land on the first one; the hit alone cannot tell them apart. Punctuation, non-ASCII and duplicate suffix behaviour were not observable in the current index (no such headings on the non-restricted pages), so those follow the encoding rule above, unverified.
+- Inline formatting: parse writes `**bold**`, `*italic*`, `` `code` `` and `[text](href)` into heading text, but Confluence builds the id from plain text, so those markers are stripped first. If a marker character is still left (a literal `*` or `[` in the real heading, an image-like `![..](..)`), no fragment is added.
+- Also no fragment when the title or heading holds `[REDACTED:`, or the encoded anchor is over 512 characters.
+- Duplicate headings: if two used hits on the same page share the last heading but sit in different sections, neither gets a fragment (the id would be ambiguous). A duplicate heading that appears in only one used hit still links to the first occurrence.

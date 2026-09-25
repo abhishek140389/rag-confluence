@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 
+from answer.anchors import deep_link
 from rag_common import ValidationError, check, load_jsonl, write_atomic
 from rag_common.http import Route, UpstreamError, post_json, serve
 from rag_common.tracing import flush, safe_kv, traced, with_text
@@ -117,7 +118,7 @@ def parse_reply(text: str, hits: list[dict], request_id: str = "-") -> tuple[str
     if not order:
         return "", [], "no_citation"
     cites = [{"n": n, "chunk_id": hits[n - 1]["chunk_id"], "page_id": hits[n - 1]["page_id"],
-              "url": hits[n - 1]["url"], "title": hits[n - 1]["title"]} for n in order]
+              "url": deep_link(hits[n - 1], hits), "title": hits[n - 1]["title"]} for n in order]
     return text, cites, None
 
 
