@@ -17,10 +17,12 @@ On contract breach: prints `chat: bad request or response: ...` to stderr, exit 
 
 Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach none of them (only ingest reads them). To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
 
-No login, no history, nothing stored. Set `CONFLUENCE_BASE_URL` (e.g., https://wiki.example.test) so source titles become links; without it, URLs are shown as plain text. Wait limit is 190 seconds (fixed: answer's worst case is 60 s retrieve + 120 s llm + margin).
+No login, no history, nothing stored. Set `CONFLUENCE_BASE_URL` (e.g., https://wiki.example.test) so source titles and markers become links; without it they are shown as plain text and no URL is ever printed. Wait limit is 190 seconds (fixed: answer's worst case is 60 s retrieve + 120 s llm + margin).
 
 **Web UI behaviour:**
-- Sources: one line per page (grouped by `page_id`, else url; first-appearance order) with all its markers, e.g. `[3][4] Author setup`, one link when the link rule allows it. `[n]` markers in the answer text are unchanged. `groupSources` in app.js mirrors the CLI grouping; a test runs both on one sample.
+- Status line (aria-live, for screen readers) says only `Answer ready.` or `No answer.`. The refusal reason is shown once, in the amber block, which sits inside the `Answer` region (`#result`) that receives focus after Ask, so assistive tech reads it.
+- Sources: one line per page (grouped by `page_id`, else url; first-appearance order), e.g. `[3][4] Deploy runbook`. Each marker is its own link to ITS citation's url, so when the answer service puts a heading anchor in the url (`.../pages/11#Deploy-runbook-Rollback`) the click lands on that section; the title links to the first url of that page that passes the link rule. Markers sharing one url are a single link (one tab stop). A marker whose url fails the link rule is plain text, and no url is ever printed as text. Marker links carry an `aria-label` such as `Source 3: Deploy runbook`; inline markers show the model's exact text (`[01]` stays `[01]`). The CLI prints the first citation's url per page.
+- Inline `[n]` in the answer text becomes a link to citation n when the response has that n and its url passes the link rule. Only `[` + 1 to 3 digits + `]` is a marker; `[1,2]`, `[a]`, `[ 1 ]`, `[1000]`, and markers inside `**bold**` stay literal. A marker with no citation stays literal text. `groupSources` in app.js mirrors the CLI grouping; a test runs both on one sample.
 - Answer text renders a small markdown subset, parsed by `parseAnswer` (pure, linear time, no HTML parsing) and built with createElement/textContent: paragraphs (blank-line separated, single newlines become line breaks), `**bold**` (within one line), numbered lists (`1. `; a list keeps its start number and continues across blank lines), bullet lists (`- ` or `* `). Not supported on purpose, shown as literal text: links, images, headings, code, italics, tables, nested lists, HTML. An unmatched `**` stays literal.
 
 **Security (loopback-only, no login, so only localhost can reach):**
@@ -41,8 +43,9 @@ Test: `cd services/chat && uv run pytest` (web and CLI mocked answer service, no
 Known limits: page layout, dark mode and focus behaviour are string-tested or read-checked only; there is no browser test. Links to sources always new-tab (prevents accidental back to chat). Only the markdown subset above is rendered (model text is never parsed as HTML). No way to report an answer as wrong or incomplete (future feature).
 
 Manual browser checklist (start `python tests/fake_answer.py 18901`, then `ANSWER_URL=http://127.0.0.1:18901 python -m chat serve --port 18902`; needs `CONFLUENCE_BASE_URL=https://wiki.example.test` for links):
-- `twochunks`: Sources shows two lines (`[3][4] Author setup`, `[5] Publish steps`), not three.
+- `twochunks`: Sources shows two lines (`[3][4] Deploy runbook`, `[5] Publish steps`); hover `[3]` and `[4]`: the two links end in different `#...` anchors. Status line reads `Answer ready.`
+- `deeplink`: `[1]` and `[2]` in the answer are links (different anchors), `[9]`, `[1000]`, `[1,2]` are plain text.
 - `markdown`: bold is bold, a 3-item numbered list, a bullet list, a paragraph; no literal asterisks.
 - `xss`: tags appear as literal text, no alert, only the good link is a link.
-- `refuse`: orange block reads "I can't answer that from the indexed pages. I could not find a page that matches your question well."
+- `refuse`: orange block reads "I can't answer that from the indexed pages. I could not find a page that matches your question well." and the reason appears only there; the line by the button says just `No answer.`
 - Dark mode, narrow width, keyboard focus on the answer after Ask.

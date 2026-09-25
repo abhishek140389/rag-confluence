@@ -1,6 +1,6 @@
 """Fake answer service for tests and the browser check. Invented data only.
 Run: python tests/fake_answer.py PORT   (or python -m fake_answer PORT from tests/)
-Question "refuse" gets a refusal; "twochunks" and "markdown" exercise grouping and rendering; "xss" gets hostile-looking text and URLs the page must render inert."""
+Question "refuse" gets a refusal; "twochunks" (one page, two headings) and "markdown" exercise grouping and rendering, "deeplink" inline [n] links; "xss" gets hostile-looking text and URLs the page must render inert."""
 import sys
 import threading
 
@@ -21,9 +21,13 @@ def answer_for(req: dict) -> dict:
     text = "Run the sync job [1], then roll back with the documented steps [2].\nSecond line kept."
     if q == "twochunks":
         text = "Set up the author first [3][4], then publish [5]."
-        cites = [{"n": 3, "chunk_id": "c3", "page_id": "33", "url": f"{CONF}/33", "title": "Author setup"},
-                 {"n": 4, "chunk_id": "c4", "page_id": "33", "url": f"{CONF}/33", "title": "Author setup"},
+        cites = [{"n": 3, "chunk_id": "c3", "page_id": "11", "url": f"{CONF}/11#Deploy-runbook-Rollback", "title": "Deploy runbook"},
+                 {"n": 4, "chunk_id": "c4", "page_id": "11", "url": f"{CONF}/11#Deploy-runbook-Preflight", "title": "Deploy runbook"},
                  {"n": 5, "chunk_id": "c5", "page_id": "55", "url": f"{CONF}/55", "title": "Publish steps"}]
+    if q == "deeplink":
+        text = "Roll back first [1], then check preflight [2]. Nothing backs [9] and [1000] and [1,2]."
+        cites = [{"n": 1, "chunk_id": "c1", "page_id": "11", "url": f"{CONF}/11#Deploy-runbook-Rollback", "title": "Deploy runbook"},
+                 {"n": 2, "chunk_id": "c2", "page_id": "11", "url": f"{CONF}/11#Deploy-runbook-Preflight", "title": "Deploy runbook"}]
     if q == "markdown":
         text = ("Here is the **short version** [1].\n\n1. Install the **runtime** [1]\n2. Configure the sync job\n"
                 "3. Run it [2]\n\nThings to avoid:\n- Skipping the **backup**\n* Editing live pages\n\nThat is all, see [2].")
