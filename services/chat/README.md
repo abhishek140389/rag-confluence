@@ -8,7 +8,7 @@ CLI and web UI for the answer service. Single-turn, nothing stored locally.
 POSTs answer_request.v1 to `ANSWER_URL` (default http://127.0.0.1:8003) with `user_ref = CHAT_USER_REF` (env var, default `local`). `CHAT_USER_REF` must be an opaque identifier (letters, digits, `-`, `.`, `_`), not an email — if you pass an email, the request is rejected before any network call, with a clear message.
 
 On answer: prints the answer, then `Sources:` with one line per unique page: `[1][3] title - url` (all marker numbers for that page, deduplicated pages in first-appearance order).
-On refusal: prints a fixed plain message plus the plain-language reason (no Sources block).
+On refusal: prints `I can't answer that from the indexed pages.` plus a plain-language reason (no Sources block). The reason texts live once in `REASONS` in `chat/__main__.py`; the web page gets them from the server (meta tag), so CLI and web always match: `weak_retrieval` "I could not find a page that matches your question well.", `model_declined` "The pages I found do not contain the answer.", `no_citation` "I could not base an answer on your pages. I only answer questions about your Confluence content, so try asking about a specific page or topic."
 On upstream error (HTTP >=300 from answer): prints `answer service unavailable at <url> (<code>, HTTP <n>)` to stderr, exit 2.
 On contract breach: prints `chat: bad request or response: ...` to stderr, exit 2.
 
@@ -18,6 +18,10 @@ On contract breach: prints `chat: bad request or response: ...` to stderr, exit 
 Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach none of them (only ingest reads them). To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
 
 No login, no history, nothing stored. Set `CONFLUENCE_BASE_URL` (e.g., https://wiki.example.test) so source titles become links; without it, URLs are shown as plain text. Wait limit is 190 seconds (fixed: answer's worst case is 60 s retrieve + 120 s llm + margin).
+
+**Web UI behaviour:**
+- Sources: one line per page (grouped by `page_id`, else url; first-appearance order) with all its markers, e.g. `[3][4] Author setup`, one link when the link rule allows it. `[n]` markers in the answer text are unchanged. `groupSources` in app.js mirrors the CLI grouping; a test runs both on one sample.
+- Answer text renders a small markdown subset, parsed by `parseAnswer` (pure, linear time, no HTML parsing) and built with createElement/textContent: paragraphs (blank-line separated, single newlines become line breaks), `**bold**` (within one line), numbered lists (`1. `; a list keeps its start number and continues across blank lines), bullet lists (`- ` or `* `). Not supported on purpose, shown as literal text: links, images, headings, code, italics, tables, nested lists, HTML. An unmatched `**` stays literal.
 
 **Security (loopback-only, no login, so only localhost can reach):**
 - Host header check: blocks DNS rebinding attacks (only 127.0.0.1 and localhost allowed).
@@ -34,4 +38,11 @@ Run web: `uv run --package rag-chat python -m chat serve --port 8004` (requires 
 
 Test: `cd services/chat && uv run pytest` (web and CLI mocked answer service, no network).
 
-Known limits: page layout, dark mode and focus behaviour are string-tested or read-checked only; there is no browser test. Links to sources always new-tab (prevents accidental back to chat). No markdown rendering in answer text (safety: model text is never parsed). No way to report an answer as wrong or incomplete (future feature).
+Known limits: page layout, dark mode and focus behaviour are string-tested or read-checked only; there is no browser test. Links to sources always new-tab (prevents accidental back to chat). Only the markdown subset above is rendered (model text is never parsed as HTML). No way to report an answer as wrong or incomplete (future feature).
+
+Manual browser checklist (start `python tests/fake_answer.py 18901`, then `ANSWER_URL=http://127.0.0.1:18901 python -m chat serve --port 18902`; needs `CONFLUENCE_BASE_URL=https://wiki.example.test` for links):
+- `twochunks`: Sources shows two lines (`[3][4] Author setup`, `[5] Publish steps`), not three.
+- `markdown`: bold is bold, a 3-item numbered list, a bullet list, a paragraph; no literal asterisks.
+- `xss`: tags appear as literal text, no alert, only the good link is a link.
+- `refuse`: orange block reads "I can't answer that from the indexed pages. I could not find a page that matches your question well."
+- Dark mode, narrow width, keyboard focus on the answer after Ask.

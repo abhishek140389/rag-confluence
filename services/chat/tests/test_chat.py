@@ -68,7 +68,7 @@ def test_refused_prints_message_and_no_sources(fake, capsys):
     out["r"] = REFUSED
     assert main(["ask", "q?"]) == 0
     text = capsys.readouterr().out
-    assert "can't answer" in text and "do not contain the answer" in text and "Sources" not in text
+    assert "can't answer" in text and "do not contain the answer" in text and "Reason:" not in text and "Sources" not in text
 
 
 def test_answer_down_is_friendly_exit_2(fake, capsys):
