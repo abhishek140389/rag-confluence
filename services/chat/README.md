@@ -15,6 +15,8 @@ On contract breach: prints `chat: bad request or response: ...` to stderr, exit 
 ## Web UI
 `python -m chat serve --port 8004` (or included in `bash scripts/local_stack.sh start`, which starts it as the fourth service) serves a one-page web UI on 127.0.0.1 only. GET / serves index.html, which loads `/app.js` and `/app.css` (a fixed allowlist of three files, CSP `script-src 'self'` forbids inline). POST /api/ask accepts JSON `{schema_version: 1, user_ref: string, question: string}`, returns JSON `{schema_version: 1, request_id: string, answer: string, refused: bool, refusal_reason?: string, citations?: [{n: int, title: string, url: string, page_id: string}]}`. GET /health returns 200.
 
+Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach none of them (only ingest reads them). To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
+
 No login, no history, nothing stored. Set `CONFLUENCE_BASE_URL` (e.g., https://wiki.example.test) so source titles become links; without it, URLs are shown as plain text. Wait limit is 190 seconds (fixed: answer's worst case is 60 s retrieve + 120 s llm + margin).
 
 **Security (loopback-only, no login, so only localhost can reach):**

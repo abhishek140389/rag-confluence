@@ -304,6 +304,8 @@ Reason: no page matched the question well enough | the pages found do not contai
 - Title is always the page title (not the section heading)
 - URL is always the page URL (not a link to the specific section)
 
+Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach none of them (only ingest reads them). To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
+
 ### Stop the stack
 ```bash
 bash scripts/local_stack.sh stop

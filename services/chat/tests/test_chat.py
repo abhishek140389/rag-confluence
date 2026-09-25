@@ -260,11 +260,13 @@ def test_stale_pid_file_is_detected_and_unrelated_pid_never_killed(stack, tmp_pa
 
 
 FAKE_UV = """#!/bin/bash
-# fake `uv run ... serve --port N`: marks the port healthy, then idles (dies after 3s if FAKE_DIE matches the port)
-port="${@: -1}"; touch "$MARK/up.$port"
-if [[ "${FAKE_DIE:-}" == "$port" ]]; then sleep 3; rm -f "$MARK/up.$port"; exit 3; fi
+# fake `uv run ... serve --port N`: records its environment, marks the port healthy, then idles
+# (dies after 3s if $MARK/die holds the port). The script starts children with `env -i`, so MARK is baked in and flags are files.
+MARK=@MARK@
+port="${@: -1}"; env > "$MARK/env.$port"; touch "$MARK/up.$port"
+if [[ "$(cat "$MARK/die" 2>/dev/null)" == "$port" ]]; then sleep 3; rm -f "$MARK/up.$port"; exit 3; fi
 sleep 300 & c=$!; echo $c > "$MARK/child.$port"
-[[ -n "${FAKE_ORPHAN:-}" ]] && { trap 'rm -f "$MARK/up.$port"; exit 0' TERM; wait; }  # like real uv: dies alone, child lives on
+[[ -f "$MARK/orphan" ]] && { touch "$MARK/orphaned.$port"; trap 'rm -f "$MARK/up.$port"; exit 0' TERM; wait; }  # like real uv: dies alone, child lives on
 trap 'kill $c; rm -f "$MARK/up.$port"; exit 0' TERM; wait
 """
 FAKE_CURL = """#!/bin/bash
@@ -277,7 +279,7 @@ url="${@: -1}"; port="${url##*:}"; port="${port%%/*}"
 def fakestack(stack, tmp_path):
     bin_, mark = tmp_path / "bin", tmp_path / "mark"
     bin_.mkdir(); mark.mkdir(); (tmp_path / "services" / "retrieve").mkdir(parents=True)
-    for name, body in (("uv", FAKE_UV), ("curl", FAKE_CURL), ("docker", "#!/bin/bash\nexit 0\n")):
+    for name, body in (("uv", FAKE_UV.replace("@MARK@", str(mark))), ("curl", FAKE_CURL), ("docker", "#!/bin/bash\nexit 0\n")):
         (bin_ / name).write_text(body); (bin_ / name).chmod(0o755)
     env = {"PATH": f"{bin_}:/usr/bin:/bin", "MARK": str(mark), "DATA_DIR": str(tmp_path / "d"),
            "RETRIEVE_URL": "http://127.0.0.1:18001", "LLM_URL": "http://127.0.0.1:18002",
@@ -335,10 +337,12 @@ def test_missing_chat_ui_url_uses_default_port(stack):
 
 def test_stop_kills_retrieve_shaped_command_and_its_child(stack, fakestack):
     env, mark = fakestack
-    p = _start(stack, {**env, "FAKE_ORPHAN": "1"})
+    (mark / "orphan").write_text("1")
+    p = _start(stack, env)
     try:
         _wait_ready(p)
         child = int((mark / "child.18001").read_text())
+        assert (mark / "orphaned.18001").exists()  # the orphan branch of the fake uv really ran
         r = stack("stop", env={"PATH": env["PATH"], "DATA_DIR": env["DATA_DIR"], "MARK": env["MARK"]})
         assert "stack stopped" in r.stdout
         p.wait(timeout=10)
@@ -388,8 +392,9 @@ def test_sigint_exits_130_and_removes_pid_file(stack, fakestack):
 
 
 def test_loop_exits_when_a_service_dies(stack, fakestack):
-    env, _ = fakestack
-    p = _start(stack, {**env, "FAKE_DIE": "18003"})
+    env, mark = fakestack
+    (mark / "die").write_text("18003")
+    p = _start(stack, env)
     try:
         _wait_ready(p)
         assert p.wait(timeout=15) == 1
@@ -404,3 +409,93 @@ def test_start_refuses_when_port_already_answers(stack, fakestack):
     (mark / "up.18001").touch()  # something already serves retrieve's port
     r = subprocess.run([BASH, str(stack.sh)], capture_output=True, text=True, cwd="/", timeout=20, env=env)
     assert r.returncode == 1 and "already answers" in r.stderr
+
+
+SENTINELS = {"CONFLUENCE_API_TOKEN": "sentinel-confluence-token", "CONFLUENCE_EMAIL": "you@example.com",
+             "LANGSMITH_API_KEY": "sentinel-langsmith-key"}
+PORTS = {"retrieve": 18001, "llm": 18002, "answer": 18003, "chat-ui": 18004}
+
+
+def _child_envs(stack, fakestack, dotenv, caller=None):
+    """Start the fake stack with `dotenv` as .env, return {service: {KEY: value}} as each fake child saw it."""
+    env, mark = fakestack
+    (stack.root / ".env").write_text(dotenv)
+    p = _start(stack, {**env, **(caller or {})})
+    try:
+        _wait_ready(p)
+        return {n: dict(l.split("=", 1) for l in (mark / f"env.{port}").read_text().splitlines() if "=" in l)
+                for n, port in PORTS.items()}
+    finally:
+        stack("stop", env={"PATH": env["PATH"], "DATA_DIR": env["DATA_DIR"]})
+        p.wait(timeout=10)
+
+
+DOTENV = ("CONFLUENCE_API_TOKEN=sentinel-confluence-token\nCONFLUENCE_EMAIL=you@example.com\n"
+          "LANGSMITH_API_KEY=sentinel-langsmith-key\nAWS_PROFILE=demo\nSTRAY_SETTING=stray\n"
+          "CHAT_USER_REF=tester\nDATABASE_URL=postgresql://u@127.0.0.1/db\n")
+
+
+def test_children_get_only_their_allowlisted_env(stack, fakestack):
+    envs = _child_envs(stack, fakestack, DOTENV)
+    blob = "\n".join(f"{k}={v}" for e in envs.values() for k, v in e.items())
+    for name, value in SENTINELS.items():  # the Confluence keys and values reach no server
+        if name.startswith("CONFLUENCE"):
+            assert all(name not in e for e in envs.values()) and value not in blob
+    assert all("STRAY_SETTING" not in e for e in envs.values())  # allowlist, not denylist
+    assert all("MARK" not in e for e in envs.values())
+    assert {n for n, e in envs.items() if "LANGSMITH_API_KEY" in e} == {"retrieve", "llm", "answer"}
+    assert {n for n, e in envs.items() if "AWS_PROFILE" in e} == {"llm"}
+    assert {n for n, e in envs.items() if "DATABASE_URL" in e} == {"retrieve"}
+    assert "PATH" in envs["chat-ui"]  # base keys still pass
+    data_dir = Path(fakestack[0]["DATA_DIR"])
+    assert envs["retrieve"]["DATA_DIR"] == str(data_dir) and envs["answer"]["DATA_DIR"] == str(data_dir)
+    assert "DATA_DIR" not in envs["chat-ui"] and "DATA_DIR" not in envs["llm"]
+    assert envs["answer"]["RETRIEVE_URL"] == "http://127.0.0.1:18001" and envs["answer"]["LLM_URL"] == "http://127.0.0.1:18002"
+    assert envs["chat-ui"]["ANSWER_URL"] == "http://127.0.0.1:18003" and envs["chat-ui"]["CHAT_USER_REF"] == "tester"
+
+
+def test_key_only_in_callers_shell_is_not_passed_unless_allowlisted(stack, fakestack):
+    caller = {"CONFLUENCE_API_TOKEN": "sentinel-confluence-token", "CONFLUENCE_EMAIL": "you@example.com",
+              "SOME_CALLER_SECRET": "sentinel-caller-secret", "VIRTUAL_ENV": "/nowhere", "AWS_SESSION_TOKEN": "sentinel-aws"}
+    envs = _child_envs(stack, fakestack, "ANSWER_MIN_SCORE=\n", caller)
+    for e in envs.values():
+        assert not {"CONFLUENCE_API_TOKEN", "CONFLUENCE_EMAIL", "SOME_CALLER_SECRET", "VIRTUAL_ENV"} & set(e)
+    assert envs["llm"]["AWS_SESSION_TOKEN"] == "sentinel-aws"  # llm reads AWS credentials from the caller only
+    assert all("AWS_SESSION_TOKEN" not in envs[n] for n in ("retrieve", "answer", "chat-ui"))
+
+
+def test_dry_run_lists_key_names_never_values(stack):
+    (stack.root / ".env").write_text(DOTENV)
+    r = stack("--dry-run", env={"CONFLUENCE_API_TOKEN": "sentinel-confluence-token"})
+    assert r.returncode == 0, r.stderr
+    for v in ("sentinel-confluence-token", "sentinel-langsmith-key", "you@example.com", "demo", "postgresql://u"):
+        assert v not in r.stdout
+    lines = {l.split("]")[0][1:]: l for l in r.stdout.splitlines() if "env keys:" in l}
+    assert "LANGSMITH_API_KEY" in lines["retrieve"] and "LANGSMITH_API_KEY" in lines["answer"]
+    assert "LANGSMITH_API_KEY" not in lines["chat-ui"] and "AWS_PROFILE" in lines["llm"] and "AWS_PROFILE" not in lines["answer"]
+    assert "CONFLUENCE_API_TOKEN" not in r.stdout and "CONFLUENCE_EMAIL" not in r.stdout
+
+
+def test_retrieve_mode_is_validated_before_it_can_shift_svc_fields(stack):
+    r = stack("--dry-run", env={"RETRIEVE_MODE": "hybrid|CONFLUENCE_API_TOKEN"})
+    assert r.returncode == 64 and "RETRIEVE_MODE" in r.stderr
+    assert stack("--dry-run", env={"RETRIEVE_MODE": "bogus"}).returncode == 64
+    ok = stack("--dry-run", env={"RETRIEVE_MODE": "hybrid+rerank"})
+    assert ok.returncode == 0 and "--mode hybrid+rerank --port 8001" in ok.stdout
+
+
+def test_repo_path_with_pipe_refused(tmp_path):
+    d = tmp_path / "a|b"; (d / "scripts").mkdir(parents=True)
+    (d / "scripts" / "local_stack.sh").write_text(SCRIPT.read_text())
+    r = subprocess.run([BASH, str(d / "scripts" / "local_stack.sh"), "--dry-run"], capture_output=True, text=True, cwd="/",
+                       env={"PATH": "/usr/bin:/bin"})
+    assert r.returncode == 64
+
+
+def test_new_non_secret_keys_pass_and_hf_token_does_not(stack, fakestack):
+    caller = {"HF_TOKEN": "sentinel-hf", "XDG_CACHE_HOME": "/x", "HF_HUB_CACHE": "/h", "AWS_CA_BUNDLE": "/ca", "LANGSMITH_WORKSPACE_ID": "w"}
+    envs = _child_envs(stack, fakestack, "ANSWER_MIN_SCORE=\n", caller)
+    assert all("HF_TOKEN" not in e and e["XDG_CACHE_HOME"] == "/x" for e in envs.values())
+    assert envs["retrieve"]["HF_HUB_CACHE"] == "/h" and "HF_HUB_CACHE" not in envs["llm"]
+    assert envs["llm"]["AWS_CA_BUNDLE"] == "/ca" and "AWS_CA_BUNDLE" not in envs["retrieve"]
+    assert "LANGSMITH_WORKSPACE_ID" in envs["answer"] and "LANGSMITH_WORKSPACE_ID" not in envs["chat-ui"]
