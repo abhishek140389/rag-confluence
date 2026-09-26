@@ -246,3 +246,34 @@ def test_other_methods_get_error_v1_404(method):
     with Running(llm_routes(lambda r: RESP)) as srv:
         r = httpx.request(method, f"http://127.0.0.1:{srv.port}/complete")
     assert r.status_code == 404 and r.json()["code"] == "invalid_request"
+
+
+def test_get_route_without_request_contract_serves_validated_body_and_rejects_post():
+    seen = []
+    routes = {"GET /status": Route(None, "error.v1", lambda r: seen.append(r) or {"schema_version": 1, "code": "internal", "message": "m"})}
+    status, out = dispatch(routes, "GET", "/status", b"")
+    assert status == 200 and out["code"] == "internal" and set(seen[0]) == {"request_id"}
+    assert dispatch(routes, "GET", "/status", b"not json")[0] == 200  # a GET body is ignored, not parsed
+    assert dispatch(routes, "POST", "/status", b"{}")[0] == 404
+    # a body-less route registered under a non-GET key must never skip request validation
+    assert dispatch({"POST /x": Route(None, "error.v1", lambda r: {})}, "POST", "/x", b"{}")[0] == 404
+
+
+def test_get_route_response_is_still_validated():
+    routes = {"GET /status": Route(None, "error.v1", lambda r: {"bad": 1})}
+    status, out = dispatch(routes, "GET", "/status", b"")
+    assert status == 500 and out["code"] == "internal"
+
+
+def test_get_route_over_a_real_socket():
+    routes = {"GET /status": Route(None, "error.v1", lambda r: {"schema_version": 1, "code": "internal", "message": "m"})}
+    server = make_server(routes)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        r = httpx.get(f"http://127.0.0.1:{server.server_address[1]}/status", timeout=5)
+        assert r.status_code == 200 and r.json()["message"] == "m"
+        assert httpx.post(f"http://127.0.0.1:{server.server_address[1]}/status", json={}, timeout=5).status_code == 404
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -1,4 +1,4 @@
-"""Example validation for the 8 answer-stage contracts: one valid record passes, each named negative fails,
+"""Example validation for the answer-stage contracts and acl_snapshot and stage_report: one valid record passes, each named negative fails,
 and additionalProperties:false is enforced at every object level."""
 import copy
 import json
@@ -29,6 +29,19 @@ GOOD = {
     "answer_golden.v1": {"id": "a-1", "question": "How so?", "answerable": True, "expected_page_ids": ["1"],
                          "reference_answer": "Like so."},
     "error.v1": {"schema_version": 1, "code": "internal", "message": "boom"},
+    "acl_snapshot.v1": {
+        "schema_version": 1, "synced_at": "2030-01-01T12:00:00Z", "scope": {"space_ids": ["9"]},
+        "spaces": {"9": {"type": "collaboration", "readers": [{"type": "user", "id": "test-owner"},
+                                                             {"type": "access-class", "id": "ALL_LICENSED_USERS"}]}},
+        "pages": {"1001": {"space_id": "9", "version": 3, "restrictions_hash": "h1", "read_levels": []},
+                  "1002": {"space_id": "9", "version": 1, "restrictions_hash": "h2",
+                           "read_levels": [[{"type": "user", "id": "test-owner"}, {"type": "group", "id": "grp-a"}]]}},
+        "groups": {"grp-a": {"members": ["test-alice"]}}},
+    "stage_report.v1": {
+        "schema_version": 1, "stage": "ingest", "mode": "delta", "result": "ok",
+        "started_at": "2030-01-01T12:00:00Z", "finished_at": "2030-01-01T12:00:05.123+00:00", "changed": True,
+        "counts": {"pages_seen": 11, "deleted": 0}, "drift_pages": 1,
+        "changed_pages": [{"page_id": "1001", "version": 4, "edited_at": "2030-01-01T11:59:00.000Z"}]},
 }
 
 
@@ -51,7 +64,10 @@ def test_extra_top_level_property_rejected(name):
 
 @pytest.mark.parametrize("name,path", [
     ("search_response.v1", ("hits", 0)), ("llm_request.v1", ("messages", 0)), ("llm_response.v1", ("usage",)),
-    ("answer_response.v1", ("citations", 0)), ("answer_response.v1", ("timings_ms",))])
+    ("answer_response.v1", ("citations", 0)), ("answer_response.v1", ("timings_ms",)),
+    ("acl_snapshot.v1", ("scope",)), ("acl_snapshot.v1", ("spaces", "9")), ("acl_snapshot.v1", ("spaces", "9", "readers", 0)),
+    ("acl_snapshot.v1", ("pages", "1002")), ("acl_snapshot.v1", ("pages", "1002", "read_levels", 0, 0)),
+    ("acl_snapshot.v1", ("groups", "grp-a")), ("stage_report.v1", ("changed_pages", 0))])
 def test_extra_nested_property_rejected(name, path):
     def add(r):
         for p in path:
@@ -209,3 +225,69 @@ def test_no_contract_pattern_ends_in_dollar():
                 for path, p in _patterns(json.loads(f.read_text()))
                 if re.search(r"(?<!\\)\$$", p)]
     assert not bad_ones, "pattern ends in $ (use (?![\\s\\S])): " + "; ".join(bad_ones)
+
+
+@pytest.mark.parametrize("name", ["acl_snapshot.v1", "stage_report.v1"])
+def test_new_contracts_follow_conventions(name):
+    schema = json.loads((contracts_dir() / f"{name}.schema.json").read_text())
+    assert "version=1" in schema["description"]
+    assert schema["properties"]["schema_version"] == {"const": 1} and "schema_version" in schema["required"]
+    bad(name, lambda r: r.pop("schema_version"))
+    bad(name, lambda r: r.update(schema_version=2))
+
+    def objects(s):
+        if isinstance(s, dict):
+            if s.get("type") == "object":
+                yield s
+            for v in s.values():
+                yield from objects(v)
+        elif isinstance(s, list):
+            for v in s:
+                yield from objects(v)
+    found = list(objects(schema))
+    assert found and all(o.get("additionalProperties") is False for o in found)
+
+
+def test_acl_snapshot_negatives():
+    n = "acl_snapshot.v1"
+    bad(n, lambda r: r.pop("groups"))  # required even when empty
+    check({**GOOD[n], "groups": {}}, n)
+    bad(n, lambda r: r["pages"]["1001"].update(title="A title"))  # title-like field
+    bad(n, lambda r: r.update(source_account_ref="hmac:abc"))
+    bad(n, lambda r: r["pages"]["1001"].update(read_levels=[[{"type": "user", "id": "a@b.com"}]]))  # email-shaped
+    bad(n, lambda r: r["spaces"]["9"]["readers"].append({"type": "user", "id": "a b"}))
+    bad(n, lambda r: r["groups"]["grp-a"]["members"].append("a@b.com"))
+    bad(n, lambda r: r["groups"].update({"g@x": {"members": []}}))
+    bad(n, lambda r: r["pages"].update({"abc": r["pages"]["1001"]}))  # page key must be digits
+    bad(n, lambda r: r["pages"].update({"12\n": r["pages"]["1001"]}))
+    bad(n, lambda r: r["pages"]["1001"].update(space_id="9\n"))
+    bad(n, lambda r: r["pages"]["1001"].update(version=0))
+    bad(n, lambda r: r["pages"]["1001"].pop("restrictions_hash"))
+    bad(n, lambda r: r["pages"]["1002"]["read_levels"][0][0].update(type="access-class"))  # levels: user or group only
+    bad(n, lambda r: r["pages"]["1002"].update(read_levels=[[]]))
+    bad(n, lambda r: r.update(synced_at="2030-01-01T12:00:00"))  # no timezone
+    bad(n, lambda r: r.update(synced_at="2030-01-01T12:00:00Z\n"))
+    bad(n, lambda r: r["scope"].pop("space_ids"))
+
+
+def test_stage_report_negatives():
+    n = "stage_report.v1"
+    for result in ("ok", "failed", "auth_failed", "rate_limited", "db_unavailable", "mass_delete_refused"):
+        check({**GOOD[n], "result": result}, n)
+    bad(n, lambda r: r.update(result="partial"))
+    bad(n, lambda r: r.update(stage="refresh"))
+    bad(n, lambda r: r.update(mode="everything"))
+    bad(n, lambda r: r["counts"].update({"Bad Key": 1}))
+    bad(n, lambda r: r["counts"].update(pages_seen=-1))
+    bad(n, lambda r: r["counts"].update(title="A title"))  # counts are integers
+    bad(n, lambda r: r["changed_pages"][0].update(title="A title"))
+    bad(n, lambda r: r["changed_pages"][0].pop("edited_at"))
+    bad(n, lambda r: r["changed_pages"][0].update(page_id="1001\n"))
+    bad(n, lambda r: r.update(changed="yes"))
+    bad(n, lambda r: r.pop("started_at"))
+
+
+def test_stage_report_description_carries_exit_code_table():
+    d = json.loads((contracts_dir() / "stage_report.v1.schema.json").read_text())["description"]
+    for line in ("0 = ok", "1 = failed", "2 = usage or config error", "3 = auth_failed"):
+        assert line in d

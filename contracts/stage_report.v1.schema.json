@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "stage_report",
+  "description": "A pipeline stage CLI writes this with --report PATH (in a finally block where possible); refresh reads counts and changed pages only from it. Ids and counts only, never titles or emails. A stage that exits 0 without a valid report fails its job. Exit codes for every CLI the worker calls: 0 = ok; 1 = failed (result failed, rate_limited, db_unavailable or mass_delete_refused); 2 = usage or config error (no report is guaranteed); 3 = auth_failed. version=1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "stage",
+    "mode",
+    "result",
+    "started_at",
+    "finished_at",
+    "changed",
+    "counts"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "stage": {
+      "enum": [
+        "ingest",
+        "parse",
+        "extract",
+        "chunk",
+        "embed"
+      ]
+    },
+    "mode": {
+      "enum": [
+        "full",
+        "acl",
+        "delta",
+        "pages",
+        "run",
+        "verify",
+        "rebuild"
+      ]
+    },
+    "result": {
+      "enum": [
+        "ok",
+        "failed",
+        "auth_failed",
+        "rate_limited",
+        "db_unavailable",
+        "mass_delete_refused"
+      ]
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+    },
+    "finished_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+    },
+    "changed": {
+      "type": "boolean"
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_]{0,39}(?![\\s\\S])": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "drift_pages": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "changed_pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "page_id",
+          "version",
+          "edited_at"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "page_id": {
+            "type": "string",
+            "pattern": "^[0-9]+(?![\\s\\S])"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "edited_at": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+          }
+        }
+      }
+    }
+  }
+}

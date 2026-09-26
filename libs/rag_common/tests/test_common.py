@@ -1,10 +1,13 @@
 import json
 import os
+import subprocess
+import sys
+import threading
 
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
 
-from rag_common import check, contracts_dir, load_jsonl, prune, write_atomic
+from rag_common import check, contracts_dir, load_jsonl, prune, sweep_tmp, write_atomic
 
 RAW = {"schema_version": 1, "id": "1", "title": "T", "space_id": "9", "version": 1,
        "url": "u", "body_storage": "<p>x</p>"}
@@ -192,3 +195,82 @@ def test_load_jsonl_skips_blank_lines_and_names_file_and_line_on_errors(tmp_path
         load_jsonl(f, "golden.v1")
     f.write_text("\n" + json.dumps(GOLDEN) + "\n\n")
     assert len(load_jsonl(f, "golden.v1")) == 1
+
+
+def test_write_atomic_concurrent_writers_never_tear_or_lose_the_temp_file(tmp_path):
+    f = tmp_path / "1.json"
+    a, b = "A" * 20000, "B" * 20000
+    write_atomic(f, a)
+    errors, stop = [], threading.Event()
+
+    def writer(val):
+        try:
+            for _ in range(200):
+                write_atomic(f, val)
+        except BaseException as e:  # noqa: BLE001 - the test reports any failure, FileNotFoundError included
+            errors.append(e)
+
+    def reader():
+        while not stop.is_set():
+            got = f.read_text()
+            if got not in (a, b):
+                errors.append(AssertionError("torn read"))
+                return
+
+    threads = [threading.Thread(target=writer, args=(v,)) for v in (a, b)]
+    r = threading.Thread(target=reader)
+    r.start()
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    stop.set()
+    r.join()
+    assert not errors
+    assert f.read_text() in (a, b)
+    assert [p.name for p in tmp_path.iterdir()] == ["1.json"]
+
+
+def test_write_atomic_temp_name_is_unique_hidden_and_ends_in_tmp(tmp_path, monkeypatch):
+    seen = []
+    real = os.replace
+    monkeypatch.setattr(os, "replace", lambda src, dst: (seen.append(os.path.basename(src)), real(src, dst))[1])
+    write_atomic(tmp_path / "1.json", "x")
+    write_atomic(tmp_path / "1.json", "y")
+    assert len(set(seen)) == 2
+    assert all(n.startswith(".1.json.") and n.endswith(".tmp") for n in seen)
+
+
+def _mode_under_umask(tmp_path, umask):
+    """_UMASK is read at import, so a fresh interpreter started under `umask` is the honest test."""
+    code = ("import sys; from pathlib import Path; from rag_common import write_atomic; "
+            "p = Path(sys.argv[1]) / '1.json'; write_atomic(p, 'x'); print(oct(p.stat().st_mode & 0o777))")
+    out = subprocess.run(["sh", "-c", f'umask {umask}; exec "$0" -c "$1" "$2"', sys.executable, code, str(tmp_path)],
+                         capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
+def test_write_atomic_mode_follows_umask_077(tmp_path):
+    assert _mode_under_umask(tmp_path, "077") == "0o600"
+
+
+def test_write_atomic_mode_follows_umask_022(tmp_path):
+    assert _mode_under_umask(tmp_path, "022") == "0o644"
+
+
+def test_sweep_tmp_removes_stray_temp_files_only(tmp_path):
+    for n in (".1.json.ab12cd.tmp", "2.json.tmp", "1.json", "keep.txt"):
+        (tmp_path / n).write_text("x")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / ".3.json.zz.tmp").write_text("x")
+    assert sweep_tmp(tmp_path) == 2
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["1.json", "keep.txt", "sub"]
+    assert (tmp_path / "sub" / ".3.json.zz.tmp").exists()  # not recursive: each stage sweeps its own folders
+    assert sweep_tmp(tmp_path / "missing") == 0
+
+
+def test_prune_never_matches_temp_names(tmp_path):
+    temps = [".1.json.ab12cd.tmp", ".att1.json.ab12cd.tmp", ".1.jsonl.ab12cd.tmp"]
+    for n in temps:
+        (tmp_path / n).write_text("x")
+    for pattern in ("*.json", "att*.json", "*.jsonl"):
+        assert prune(tmp_path, set(), pattern) == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(temps)
