@@ -526,11 +526,15 @@ def test_exit_codes(tmp_path, monkeypatch, capsys):
     auth = Fake(1)
     auth.canary = [401]
     assert run(auth) == 3
-    # not implemented yet: clear exit 2, and it never touches Confluence
-    for argv in (["delta"], ["pages", "--id", "101"], ["pages", "--space", "9"]):
+    # bad usage of the by-id and delta modes: exit 2, and it never touches Confluence
+    for argv in (["pages", "--id", "10x"], ["pages", "--space", "8"]):
         f = Fake(1)
         assert run(f, *argv) == 2 and f.requests == []
-    assert "not implemented yet" in capsys.readouterr().err
+    monkeypatch.delenv("CONFLUENCE_SPACE_ID")
+    f = Fake(1)
+    assert run(f, "delta") == 2 and f.requests == []
+    monkeypatch.setenv("CONFLUENCE_SPACE_ID", "9")
+    assert "needs CONFLUENCE_SPACE_ID" in capsys.readouterr().err
     with pytest.raises(SystemExit) as e:  # usage error
         run(Fake(1), "full", "--nope")
     assert e.value.code == 2

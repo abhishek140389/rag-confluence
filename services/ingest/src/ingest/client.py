@@ -1,6 +1,7 @@
 """Confluence Cloud REST v2 client. Read-only."""
 from __future__ import annotations
 
+import logging
 import random
 import time
 from collections.abc import Callable, Iterator
@@ -9,7 +10,9 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+log = logging.getLogger("ingest")
 PAGE_LIMIT = 100
+DELTA_LIMIT = 250
 ATTEMPTS = 4
 MAX_DELAY = 60.0
 
@@ -47,6 +50,21 @@ class AttachmentDownloadError(Exception):
     def __init__(self, status_code: int) -> None:
         self.status_code = status_code
         super().__init__(f"attachment download failed: {status_code}")
+
+
+def parse_ts(value: object) -> datetime | None:
+    """A Confluence timestamp as an aware UTC datetime, whatever offset it is written in. None if it is
+    not a timestamp: the caller then neither stops early on it nor lets it move a cursor."""
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    try:
+        return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+    except OverflowError:  # year 9999 with a negative offset
+        return None
 
 
 class ConfluenceClient:
@@ -124,10 +142,15 @@ class ConfluenceClient:
     def _paginate(self, url: str, params: dict | None) -> Iterator[dict]:
         """Yield every result across a `_links.next`-cursor pagination, following relative or
         absolute links, with loop detection. Shared by pages and attachments."""
+        for results in self._pages(url, params):
+            yield from results
+
+    def _pages(self, url: str, params: dict | None) -> Iterator[list[dict]]:
+        """One list of results per fetched page. The next page is requested only when the caller asks for it."""
         visited = {url}
         while url:
             data = self._get(url, params)
-            yield from data["results"]
+            yield data["results"]
             nxt = data.get("_links", {}).get("next")
             if nxt and nxt.startswith("/rest/"):
                 nxt = "/wiki" + nxt  # v1 links omit the /wiki context path; without it the next call 404s
@@ -166,6 +189,48 @@ class ConfluenceClient:
         params: dict = {"limit": PAGE_LIMIT}
         url = f"{self._site}/wiki/api/v2/attachments"
         yield from self._paginate(url, params)
+
+    def _modified(self, url: str, params: dict, cutoff: datetime | None) -> Iterator[dict]:
+        """A newest-first listing (by version.createdAt) down to `cutoff`. Every item of a fetched page that is
+        not older than the cutoff is yielded (an unparseable stamp counts as not older), whatever its position:
+        the sort is not trusted inside a page. The next page is requested only if this page held something
+        not older, so an all-old page ends the walk. Items out of order are counted in `ingest.delta_unsorted`."""
+        prev, unsorted = None, 0
+        try:
+            for results in self._pages(url, params):
+                old = 0
+                for item in results:
+                    when = parse_ts((item.get("version") or {}).get("createdAt"))
+                    if when and prev and when > prev:
+                        unsorted += 1
+                    prev = when or prev
+                    if cutoff and when and when < cutoff:
+                        old += 1
+                        continue
+                    yield item
+                if cutoff and results and old == len(results):
+                    return
+        finally:
+            if unsorted:
+                log.warning("ingest.delta_unsorted count=%d", unsorted)
+
+    def list_pages_modified(self, space_id: str, cutoff: datetime | None) -> Iterator[dict]:
+        """Current pages of the space, newest edit first, down to `cutoff`. No body."""
+        params = {"space-id": space_id, "status": "current", "sort": "-modified-date", "limit": DELTA_LIMIT}
+        yield from self._modified(f"{self._site}/wiki/api/v2/pages", params, cutoff)
+
+    def list_attachments_modified(self, cutoff: datetime | None) -> Iterator[dict]:
+        """Site-wide attachments (same scoping as list_attachments), newest edit first, down to `cutoff`."""
+        params = {"sort": "-modified-date", "limit": DELTA_LIMIT}
+        yield from self._modified(f"{self._site}/wiki/api/v2/attachments", params, cutoff)
+
+    def get_attachment(self, attachment_id: str) -> dict:
+        """One attachment by id (evidence before an attachment is removed for missing from a page listing)."""
+        return self._get(f"{self._site}/wiki/api/v2/attachments/{attachment_id}")
+
+    def list_page_attachments(self, page_id: str) -> Iterator[dict]:
+        """Every attachment of one page: a complete listing, so what it lacks is gone from that page."""
+        yield from self._paginate(f"{self._site}/wiki/api/v2/pages/{page_id}/attachments", {"limit": DELTA_LIMIT})
 
     # --- permission sync (v1 for restrictions, which have no v2 equivalent; v2 for spaces)
 
