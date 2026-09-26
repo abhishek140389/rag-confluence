@@ -34,7 +34,7 @@ class UpstreamError(Exception):
 
 @dataclass(frozen=True)
 class Route:
-    request_contract: str
+    request_contract: str | None  # None for a body-less GET: the body is ignored and the handler gets only request_id
     response_contract: str
     handler: Callable[[dict], dict]  # gets the validated request with request_id filled in
 
@@ -55,7 +55,7 @@ def dispatch(routes: dict[str, Route], method: str, path: str, body: bytes, serv
     request_id, label = uuid.uuid4().hex, "unmatched"
     if (method, path) == ("GET", "/health"):
         status, out, label = 200, {"status": "ok"}, path
-    elif (route := routes.get(f"{method} {path}")) is None:
+    elif (route := routes.get(f"{method} {path}")) is None or (route.request_contract is None and method != "GET"):
         status, out = _error(404, "invalid_request", "no such route", request_id)
     else:
         label = path
@@ -68,16 +68,19 @@ def dispatch(routes: dict[str, Route], method: str, path: str, body: bytes, serv
 def _run(route: Route, body: bytes, request_id: str) -> tuple[int, dict, str]:
     if len(body) > MAX_BODY:
         return (*_error(413, "invalid_request", f"body over {MAX_BODY} bytes", request_id), request_id)
-    try:
-        req = json.loads(body)
-    except (ValueError, RecursionError):  # RecursionError: deeply nested brackets
-        return (*_error(400, "invalid_request", "body is not valid JSON", request_id), request_id)
-    if isinstance(req, dict) and isinstance(req.get("request_id"), str) and _RID.fullmatch(req["request_id"]):
-        request_id = req["request_id"]
-    try:
-        check(req, route.request_contract)
-    except ValidationError as e:
-        return (*_error(400, "invalid_request", f"{route.request_contract}: {_where(e)}", request_id), request_id)
+    if route.request_contract is None:
+        req = {}
+    else:
+        try:
+            req = json.loads(body)
+        except (ValueError, RecursionError):  # RecursionError: deeply nested brackets
+            return (*_error(400, "invalid_request", "body is not valid JSON", request_id), request_id)
+        if isinstance(req, dict) and isinstance(req.get("request_id"), str) and _RID.fullmatch(req["request_id"]):
+            request_id = req["request_id"]
+        try:
+            check(req, route.request_contract)
+        except ValidationError as e:
+            return (*_error(400, "invalid_request", f"{route.request_contract}: {_where(e)}", request_id), request_id)
     req = {**req, "request_id": request_id}
     try:
         resp = route.handler(req)

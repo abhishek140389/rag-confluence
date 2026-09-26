@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "acl_snapshot",
+  "description": "ingest acl -> retrieve, evals, refresh: data/acl/acl.json. The authoritative list of live pages in scope, with each page's version and read levels. A page absent from it is denied to everyone. Read rule: the reader matches a space reader AND at least one entry at EVERY level of read_levels (OR within a level, AND across levels). Ids only: no emails, names or titles (id patterns reject @ and spaces). synced_at is the ingest host's clock; retrieve compares it to its max age. version=1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "synced_at",
+    "scope",
+    "spaces",
+    "pages",
+    "groups"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "synced_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+    },
+    "scope": {
+      "type": "object",
+      "required": [
+        "space_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "space_ids": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]+(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    "spaces": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[0-9]+(?![\\s\\S])": {
+          "type": "object",
+          "required": [
+            "type",
+            "readers"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "pattern": "^[a-z_-]{1,32}(?![\\s\\S])"
+            },
+            "readers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "user",
+                      "group",
+                      "access-class",
+                      "role"
+                    ]
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9:_-]{1,128}(?![\\s\\S])"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "pages": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[0-9]+(?![\\s\\S])": {
+          "type": "object",
+          "required": [
+            "space_id",
+            "version",
+            "restrictions_hash",
+            "read_levels"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "space_id": {
+              "type": "string",
+              "pattern": "^[0-9]+(?![\\s\\S])"
+            },
+            "version": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "restrictions_hash": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9+/=_.:-]{1,128}(?![\\s\\S])"
+            },
+            "read_levels": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "type",
+                    "id"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "enum": [
+                        "user",
+                        "group"
+                      ]
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9:_-]{1,128}(?![\\s\\S])"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "groups": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z0-9:_-]{1,128}(?![\\s\\S])": {
+          "type": "object",
+          "required": [
+            "members"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "members": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9:_-]{1,128}(?![\\s\\S])"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
