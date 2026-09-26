@@ -453,3 +453,10 @@ def test_serve_passes_fetch_to_the_search_call():
     main(["serve", "--mode", "vector", "--fetch", "7"], make_backends=lambda *a, **k: b,
          serve_fn=lambda r, **kw: dispatch(r, "POST", "/search", body, "retrieve"))
     assert calls["vector"] == [("q", 7)]
+
+
+def test_serve_outputs_lead_with_hit_count_and_top_chunk_id_ids_only(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "ids")
+    o = _serve_outputs({"hits": [{"chunk_id": "1:0:0", "text": "SECRET"}, {"chunk_id": "2:0:0", "text": "SECRET"}]})
+    assert o == {"hit_count": 2, "top_chunk_id": "1:0:0", "chunk_ids": ["1:0:0", "2:0:0"]}
+    assert _serve_outputs({"hits": []}) == {"hit_count": 0, "top_chunk_id": None, "chunk_ids": []}
