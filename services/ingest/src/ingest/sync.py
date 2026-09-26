@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,8 +13,9 @@ from pathlib import Path
 from langchain_core.document_loaders import BaseLoader
 from langchain_core.documents import Document
 from rag_common import ValidationError, check, contracts_dir, write_atomic
+from rag_common.acl import ACCOUNT_ID
 
-from .client import AttachmentDownloadError, AttachmentTooLarge, ConfluenceClient, NotFound
+from .client import AttachmentDownloadError, AttachmentTooLarge, AuthFailed, ConfluenceClient, NotFound
 
 log = logging.getLogger("ingest")
 
@@ -445,4 +447,226 @@ def sync_attachments(
         result.skipped_type, result.skipped_size, result.skipped_unknown_page,
         result.download_failed, len(result.deleted),
     )
+    return result
+
+
+# --- permission sync (`ingest acl`): data/acl/acl.json (acl_snapshot.v1) and data/raw/_drift.json
+
+class AclUnreadable(Exception):
+    """A permission fact could not be read for a reason that is not the token (e.g. 403 on one group's
+    members with a passing canary). The run fails (exit 1) and writes nothing: a group with unknown members
+    must not silently become empty."""
+
+
+class PersonalSpaceRefused(Exception):
+    """The scoped space is a personal space. Its readers are usually one owner, and nothing here is
+    meant to index one: a config error (exit 2), nothing written."""
+
+
+@dataclass
+class AclResult:
+    pages: int = 0
+    open: int = 0
+    restricted: int = 0
+    missing: int = 0  # candidates omitted because their read levels could not be resolved (fail closed)
+    changed: int = 0  # restrictions changed since the previous snapshot
+    drift: dict[str, list[str]] = field(default_factory=dict)  # kind -> page ids
+
+    @property
+    def drift_pages(self) -> list[str]:
+        return sorted({p for ids in self.drift.values() for p in ids})
+
+
+def _parse_level(op: object) -> list[dict] | None:
+    """One read restriction object -> its entries [{type, id}], [] if unrestricted, None if it cannot be
+    trusted (shape missing, truncated, or every entry lacks a usable id). Ids only: only accountId
+    (user) and id (group) are ever read from an entry, so no email, name or title can be copied."""
+    r = op.get("restrictions") if isinstance(op, dict) else None
+    if not isinstance(r, dict):
+        return None
+    entries: dict[tuple[str, str], dict] = {}
+    dropped = 0
+    for kind, key in (("user", "accountId"), ("group", "id")):
+        sub = r.get(kind)
+        if not isinstance(sub, dict) or not isinstance(sub.get("results"), list):
+            return None
+        results = sub["results"]
+        size, limit = sub.get("size", len(results)), sub.get("limit")
+        # v1 `size` is the returned count, not the total, so a full page (size >= limit) may be truncated.
+        if "next" in (sub.get("_links") or {}) or size != len(results) or (isinstance(limit, int) and size >= limit):
+            return None  # cannot be sure the list is complete: re-read it, and if still unsure the page is omitted
+        for e in results:
+            ident = e.get(key) if isinstance(e, dict) else None
+            if isinstance(ident, str) and ACCOUNT_ID.fullmatch(ident):
+                entries[(kind, ident)] = {"type": kind, "id": ident}
+            else:
+                dropped += 1  # dropping an entry only narrows access
+    if dropped and not entries:
+        return None  # restricted to someone we cannot name: nobody may read
+    return [entries[k] for k in sorted(entries)]
+
+
+def _previous_hashes(path: Path) -> dict[str, str]:
+    """{page_id: restrictions_hash} of the last snapshot; {} if it is missing or invalid."""
+    try:
+        data = json.loads(path.read_text())
+        check(data, "acl_snapshot.v1")
+        return {pid: p["restrictions_hash"] for pid, p in data["pages"].items()}
+    except (OSError, ValueError, ValidationError):
+        return {}
+
+
+def sync_acl(client: ConfluenceClient, data_dir: Path, space_id: str) -> AclResult:
+    """Read every permission fact first, build and validate the snapshot, and only then write: any listing
+    error raises before a byte is written, so the previous acl.json stays as it was and ages out
+    (retrieve fails closed on a stale snapshot). Pages that cannot be fully resolved are left out."""
+    synced_at = now_iso()  # taken before the reads: the snapshot is never newer than it claims
+    space = client.get_space(space_id)
+    if space.get("type") == "personal":
+        raise PersonalSpaceRefused(f"space {space_id} is a personal space; ingest acl will not sync it")
+    if not isinstance(space.get("key"), str):
+        raise NotFound("space has no key")  # cannot scope the CQL listing: fail the run, write nothing
+    space_key, space_type = space["key"], str(space.get("type", ""))
+
+    raw_dir, acl_path = data_dir / "raw", data_dir / "acl" / "acl.json"
+    state = _load_state(raw_dir / "_state.json")
+    att_state = _load_attachment_state(raw_dir / "attachments" / "_state.json")
+    prev = _previous_hashes(acl_path)
+
+    readers: dict[tuple[str, str], dict] = {}
+    for a in client.space_permissions(space_id):
+        op, who = a.get("operation") or {}, a.get("principal") or {}
+        ident = who.get("id")
+        if (op.get("key"), op.get("targetType")) == ("read", "space") and who.get("type") in (
+            "user", "group", "access-class",
+        ) and isinstance(ident, str) and ACCOUNT_ID.fullmatch(ident):
+            readers[(who["type"], ident)] = {"type": who["type"], "id": ident}
+
+    listed: dict[str, dict] = {}
+    not_current: set[str] = set()  # a trashed page the search index still lists: never a candidate
+    for item in client.list_content_acl(space_key):
+        pid = str(item["id"])
+        if (item.get("space") or {}).get("key") != space_key:
+            continue  # other space or no space shown: not listed; if ingest knows it, get_content below decides
+        if item.get("status", "current") == "current":
+            listed[pid] = item
+        else:
+            not_current.add(pid)
+
+    def fallback_level(pid: str) -> list[dict] | None:
+        try:
+            data = client.get_restrictions(pid)
+        except NotFound:
+            return None
+        except AuthFailed as e:
+            if e.status_code == 403:
+                client.canary(space_id)  # AuthFailed if the token is what broke; else just this page
+                return None
+            raise
+        read = next((r for r in data.get("results", []) if isinstance(r, dict) and r.get("operation") == "read"), None)
+        return _parse_level(read)
+
+    own: dict[str, list[dict] | None] = {}
+
+    def level_of(pid: str) -> list[dict] | None:
+        if pid not in own:
+            item = listed.get(pid)
+            level = _parse_level(((item or {}).get("restrictions") or {}).get("read")) if item else None
+            own[pid] = level if level is not None else fallback_level(pid)
+        return own[pid]
+
+    result = AclResult()
+    infos: dict[str, dict] = dict(listed)
+    for pid in _in_scope(state, space_id):
+        if pid in listed or pid in not_current:
+            continue
+        try:  # in state but not in the CQL result: trashed, moved, or just not indexed yet
+            info = client.get_content(pid)
+        except NotFound:
+            continue  # gone: absent from the snapshot, flagged below as drift
+        except AuthFailed as e:
+            if e.status_code != 403:
+                raise
+            client.canary(space_id)
+            result.missing += 1
+            continue
+        if info.get("status", "current") == "current" and (info.get("space") or {}).get("key") == space_key:
+            infos[pid] = info  # trashed or moved out of the space: left out, flagged below as drift
+
+    pages: dict[str, dict] = {}
+    for pid, info in sorted(infos.items()):
+        ancestors = info.get("ancestors")
+        version = (info.get("version") or {}).get("number")
+        if not re.fullmatch(r"[0-9]+", pid) or not isinstance(ancestors, list) or not isinstance(version, int) or version < 1:
+            result.missing += 1
+            continue
+        # The chain is v1 `expand=ancestors`. Unverified: it may omit Cloud folders, whose restrictions would
+        # then be missed (fail-open). Compare against v2 `pages/{id}/ancestors` at the first real run (README).
+        # An element we cannot name is never skipped: dropping an ancestor could widen access.
+        if not all(isinstance(a, dict) and isinstance(a.get("id"), str) for a in ancestors):
+            result.missing += 1
+            continue
+        levels, ok = [], True
+        for ident in [a["id"] for a in ancestors] + [pid]:
+            level = level_of(ident)
+            if level is None:
+                ok = False
+                break
+            if level:
+                levels.append(level)
+        if not ok:
+            result.missing += 1
+            continue
+        digest = hashlib.sha256(json.dumps(levels, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        pages[pid] = {"space_id": space_id, "version": version, "restrictions_hash": digest, "read_levels": levels}
+
+    referenced = {r["id"] for r in readers.values() if r["type"] == "group"}
+    referenced |= {e["id"] for p in pages.values() for lv in p["read_levels"] for e in lv if e["type"] == "group"}
+    groups: dict[str, dict] = {}
+    for gid in sorted(referenced):
+        try:
+            members = {
+                u["accountId"] for u in client.group_members(gid)
+                if isinstance(u, dict) and isinstance(u.get("accountId"), str) and ACCOUNT_ID.fullmatch(u["accountId"])
+            }  # anything else is skipped: fewer members only narrows access
+        except NotFound:
+            members = set()  # a deleted group grants nothing
+        except AuthFailed as e:
+            if e.status_code == 403:
+                client.canary(space_id)  # AuthFailed (exit 3) if the token broke
+                raise AclUnreadable() from None  # a permission gap on this group: fail, but not auth_failed
+            raise
+        groups[gid] = {"members": sorted(members)}
+
+    att_listing = list(client.list_attachments())
+
+    snapshot = {
+        "schema_version": 1, "synced_at": synced_at, "scope": {"space_ids": [space_id]},
+        "spaces": {space_id: {"type": space_type, "readers": sorted(readers.values(), key=lambda r: (r["type"], r["id"]))}},
+        "pages": pages, "groups": groups,
+    }
+    check(snapshot, "acl_snapshot.v1")
+
+    result.pages = len(pages)
+    result.restricted = sum(1 for p in pages.values() if p["read_levels"])
+    result.open = result.pages - result.restricted
+    result.changed = sum(1 for pid, p in pages.items() if pid in prev and prev[pid] != p["restrictions_hash"])
+    in_state = set(_in_scope(state, space_id))
+    drift = {
+        "new": [p for p in pages if p not in state],
+        "version_mismatch": [p for p, meta in pages.items() if p in state and state[p].get("version") != meta["version"]],
+        "gone": sorted(in_state - set(pages)),
+    }
+    current_att = {str(a["id"]) for a in att_listing if a.get("status") == "current"}
+    if current_att:  # an empty listing is an API problem, not "every attachment vanished" (same rule as ingest full)
+        drift["attachment_vanished"] = sorted({
+            str(att_state[a]["page_id"]) for a in _in_scope(att_state, space_id)
+            if a not in current_att and att_state[a].get("page_id")
+        })
+    result.drift = {k: sorted(v) for k, v in drift.items() if v}
+
+    # Writes last. _drift.json first: if the run dies between the two, the old acl.json ages out and the
+    # next run repeats both. acl.json is the commit point.
+    write_atomic(raw_dir / "_drift.json", json.dumps({"page_ids": result.drift_pages}))
+    write_atomic(acl_path, json.dumps(snapshot))
     return result

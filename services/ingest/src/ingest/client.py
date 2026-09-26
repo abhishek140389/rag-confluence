@@ -23,6 +23,11 @@ class AuthFailed(Exception):
         super().__init__(f"auth failed: {status_code}")
 
 
+class OffSiteLink(Exception):
+    """A pagination link led away from the configured site (other host, scheme or port). Never followed:
+    the Basic auth header must not leave the site. Carries no URL."""
+
+
 class NotFound(Exception):
     """404 on a page or listing call. Never proof of deletion by itself: the caller re-runs the
     canary, and only a passing canary makes it evidence."""
@@ -55,6 +60,7 @@ class ConfluenceClient:
         jitter: Callable[[float], float] = lambda delay: random.uniform(0.0, 0.1 * delay),
     ) -> None:
         self._site = base_url.rstrip("/")
+        self._origin = httpx.URL(self._site)
         self._sleep = sleep
         self._jitter = jitter  # extra wait for a delay; injectable so tests are deterministic
         self._http = httpx.Client(
@@ -123,7 +129,13 @@ class ConfluenceClient:
             data = self._get(url, params)
             yield from data["results"]
             nxt = data.get("_links", {}).get("next")
+            if nxt and nxt.startswith("/rest/"):
+                nxt = "/wiki" + nxt  # v1 links omit the /wiki context path; without it the next call 404s
             url = str(httpx.URL(url).join(nxt)) if nxt else ""  # next may be relative or absolute
+            if url:
+                target = httpx.URL(url)
+                if (target.scheme, target.host, target.port) != ("https", self._origin.host, self._origin.port):
+                    raise OffSiteLink()  # absolute or protocol-relative link to elsewhere: stop before any request
             if url in visited:
                 raise RuntimeError(f"pagination loop at {url}")
             visited.add(url)
@@ -154,6 +166,47 @@ class ConfluenceClient:
         params: dict = {"limit": PAGE_LIMIT}
         url = f"{self._site}/wiki/api/v2/attachments"
         yield from self._paginate(url, params)
+
+    # --- permission sync (v1 for restrictions, which have no v2 equivalent; v2 for spaces)
+
+    def get_space(self, space_id: str) -> dict:
+        """{id, key, type, ...}. The caller keeps only key and type."""
+        return self._get(f"{self._site}/wiki/api/v2/spaces/{space_id}")
+
+    def space_permissions(self, space_id: str) -> Iterator[dict]:
+        """Yield every {principal: {type, id}, operation: {key, targetType}} assignment of the space."""
+        yield from self._paginate(f"{self._site}/wiki/api/v2/spaces/{space_id}/permissions", {"limit": 250})
+
+    def list_content_acl(self, space_key: str) -> Iterator[dict]:
+        """Bulk CQL listing of the space's pages with read restrictions, ancestors and version in one
+        call per 100 pages; `space` lets the caller reject an item from another space (reads the database, not the search index, for the expanded fields). CQL
+        never returns drafts, and no status is requested."""
+        quoted = space_key.replace("\\", "\\\\").replace('"', '\\"')
+        params = {
+            "cql": f'space="{quoted}" and type=page',
+            "expand": "restrictions.read.restrictions.user,restrictions.read.restrictions.group,ancestors,version,space",
+            "limit": PAGE_LIMIT,
+        }
+        yield from self._paginate(f"{self._site}/wiki/rest/api/content/search", params)
+
+    def get_content(self, page_id: str) -> dict:
+        """Per-page fallback: status, version, ancestors and the space key of one page."""
+        return self._get(
+            f"{self._site}/wiki/rest/api/content/{page_id}", {"expand": "ancestors,version,space"}
+        )
+
+    def get_restrictions(self, page_id: str) -> dict:
+        """Per-page fallback: `results[]` with one entry per operation (read, update)."""
+        return self._get(
+            f"{self._site}/wiki/rest/api/content/{page_id}/restriction",
+            {"expand": "restrictions.user,restrictions.group"},
+        )
+
+    def group_members(self, group_id: str) -> Iterator[dict]:
+        """Yield the users of one group. Membership is flat on Cloud (no nested groups)."""
+        yield from self._paginate(
+            f"{self._site}/wiki/rest/api/group/member", {"groupId": group_id, "limit": 200}
+        )
 
     def download_attachment(self, download_link: str, max_bytes: int) -> bytes:
         """GET the attachment's binary content via its `_links.download` path, prefixed with

@@ -527,7 +527,7 @@ def test_exit_codes(tmp_path, monkeypatch, capsys):
     auth.canary = [401]
     assert run(auth) == 3
     # not implemented yet: clear exit 2, and it never touches Confluence
-    for argv in (["acl"], ["delta"], ["pages", "--id", "101"], ["pages", "--space", "9"]):
+    for argv in (["delta"], ["pages", "--id", "101"], ["pages", "--space", "9"]):
         f = Fake(1)
         assert run(f, *argv) == 2 and f.requests == []
     assert "not implemented yet" in capsys.readouterr().err
