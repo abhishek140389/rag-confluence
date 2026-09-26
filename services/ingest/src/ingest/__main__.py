@@ -6,13 +6,17 @@ import sys
 from pathlib import Path
 
 import httpx
-from rag_common import check, sweep_tmp, write_atomic
+from rag_common import ValidationError, check, sweep_tmp, write_atomic
 
-from .client import AuthFailed, ConfluenceClient, NotFound
-from .sync import MassDeleteRefused, _load_state, check_delete_guards, now_iso, sync, sync_attachments
+from .client import AuthFailed, ConfluenceClient, NotFound, OffSiteLink
+from .sync import (
+    AclUnreadable, MassDeleteRefused, PersonalSpaceRefused, _load_state, check_delete_guards, now_iso, sync, sync_acl,
+    sync_attachments,
+)
 
 # Exit codes shared by every stage CLI (contracts/stage_report.v1 description).
-EXIT = {"ok": 0, "failed": 1, "rate_limited": 1, "db_unavailable": 1, "mass_delete_refused": 1, "auth_failed": 3}
+EXIT = {"ok": 0, "failed": 1, "rate_limited": 1, "db_unavailable": 1, "mass_delete_refused": 1, "auth_failed": 3,
+        "config_error": 2}  # config_error is internal: the report says "failed" (the contract has no such result)
 
 
 def _configure_logging() -> None:
@@ -35,7 +39,7 @@ def _parser() -> argparse.ArgumentParser:
         "--allow-mass-delete", action="store_true",
         help="this run only: allow deleting more than max(3, 20%%) of the known pages or attachments",
     )
-    acl = sub.add_parser("acl", help="not implemented yet")
+    acl = sub.add_parser("acl", help="permission and version snapshot: data/acl/acl.json, drift in data/raw/_drift.json")
     acl.add_argument("--report", type=Path)
     delta = sub.add_parser("delta", help="not implemented yet")
     delta.add_argument("--report", type=Path)
@@ -47,8 +51,11 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _report(path: Path, mode: str, result: str, started: str, counts: dict, changed_pages: list) -> None:
-    """Ids and counts only, never a title or an email (stage_report.v1)."""
+def _report(
+    path: Path, mode: str, result: str, started: str, counts: dict, changed_pages: list, drift_pages: int | None = None,
+) -> None:
+    """Ids and counts only, never a title or an email (stage_report.v1). `changed` means data/raw changed,
+    which `acl` never does: its signal to the worker is drift_pages."""
     changed = any(counts.get(k) for k in (
         "pages_changed", "pages_deleted", "attachments_downloaded",
         "attachments_rewritten", "attachments_removed",
@@ -58,6 +65,10 @@ def _report(path: Path, mode: str, result: str, started: str, counts: dict, chan
         "started_at": started, "finished_at": now_iso(), "changed": changed,
         "counts": counts, "changed_pages": changed_pages,
     }
+    if result == "config_error":
+        report["result"] = "failed"
+    if drift_pages is not None:
+        report["drift_pages"] = drift_pages
     check(report, "stage_report.v1")
     write_atomic(path, json.dumps(report))
 
@@ -93,14 +104,30 @@ def _run_full(client: ConfluenceClient, data_dir: Path, space_id: str | None, al
     )
 
 
+def _run_acl(client: ConfluenceClient, data_dir: Path, space_id: str, counts: dict) -> int:
+    client.canary(space_id)  # 401, 403 or 404 raises AuthFailed before anything is read or written
+    acl_dir = data_dir / "acl"
+    if acl_dir.is_dir():
+        sweep_tmp(acl_dir)
+    res = sync_acl(client, data_dir, space_id)
+    counts.update(
+        pages=res.pages, open=res.open, restricted=res.restricted, missing=res.missing, changed=res.changed,
+        **{f"drift_{k}": len(v) for k, v in res.drift.items()},
+    )
+    return len(res.drift_pages)
+
+
 def main(argv: list[str] | None = None, client: ConfluenceClient | None = None) -> int:
     _configure_logging()
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
         argv.insert(0, "full")  # bare `python -m ingest [--report P] [--allow-mass-delete]` is `full`
     args = _parser().parse_args(argv)
-    if args.mode != "full":
+    if args.mode not in ("full", "acl"):
         print(f"ingest {args.mode}: not implemented yet", file=sys.stderr)
+        return 2
+    if args.mode == "acl" and not os.environ.get("CONFLUENCE_SPACE_ID"):
+        print("ingest acl needs CONFLUENCE_SPACE_ID (it never syncs the whole site)", file=sys.stderr)
         return 2
     if client is None:
         try:
@@ -117,9 +144,18 @@ def main(argv: list[str] | None = None, client: ConfluenceClient | None = None) 
     started, result = now_iso(), "failed"
     counts: dict[str, int] = {}
     changed_pages: list[dict] = []
+    drift_pages: int | None = None
     try:
-        _run_full(client, data_dir, space_id, args.allow_mass_delete, counts, changed_pages)
+        if args.mode == "acl":
+            drift_pages = _run_acl(client, data_dir, space_id, counts)
+        else:
+            _run_full(client, data_dir, space_id, args.allow_mass_delete, counts, changed_pages)
         result = "ok"
+    except PersonalSpaceRefused as e:
+        print(e, file=sys.stderr)
+        result = "config_error"
+    except ValidationError:
+        log.error("ingest.failed error=contract_violation")  # never the message: it quotes the data
     except AuthFailed as e:
         log.error("ingest.auth_failed status=%d", e.status_code)
         result = "auth_failed"
@@ -130,13 +166,19 @@ def main(argv: list[str] | None = None, client: ConfluenceClient | None = None) 
         # Status only: httpx's own message embeds the request URL.
         log.error("ingest.failed status=%d", e.response.status_code)
         result = "rate_limited" if e.response.status_code == 429 else "failed"
-    except (httpx.HTTPError, NotFound) as e:
+    except (httpx.HTTPError, NotFound, OffSiteLink, AclUnreadable) as e:
         log.error("ingest.failed error=%s", type(e).__name__)
     finally:
         client.close()
+        if args.mode == "acl":
+            log.info(
+                "acl pages=%d open=%d restricted=%d missing=%d changed=%d drift_pages=%d status=%s",
+                *(counts.get(k, 0) for k in ("pages", "open", "restricted", "missing", "changed")),
+                drift_pages or 0, result,
+            )
         if args.report:
             try:
-                _report(args.report, "full", result, started, counts, changed_pages)
+                _report(args.report, args.mode, result, started, counts, changed_pages, drift_pages)
             except Exception:
                 log.exception("ingest.report_failed")
                 result = "failed" if result == "ok" else result
