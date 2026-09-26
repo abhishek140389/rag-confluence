@@ -67,7 +67,8 @@ def test_deleted_page_removed_and_logged(tmp_path):
     # id "2" missing from listing
     assert r.deleted == ["2"]
     assert not (tmp_path / "raw" / "2.json").exists()
-    assert json.loads((tmp_path / "raw" / "_deleted.jsonl").read_text().strip()) == {"id": "2"}
+    tomb = json.loads((tmp_path / "raw" / "_deleted.jsonl").read_text().strip())
+    assert tomb["id"] == "2" and tomb["reason"] == "not_in_listing" and tomb["at"].endswith("Z")
 
 
 def test_missing_raw_file_forces_refetch_even_if_state_matches(tmp_path):
@@ -80,7 +81,7 @@ def test_missing_raw_file_forces_refetch_even_if_state_matches(tmp_path):
 def test_loader_yields_langchain_documents_only_for_stale_pages():
     from ingest.sync import ChangedPagesLoader
 
-    loader = ChangedPagesLoader(make_client({"1": 1, "2": 5}, []), lambda pid, v: pid == "1")
+    loader = ChangedPagesLoader(make_client({"1": 1, "2": 5}, []), lambda meta: meta["id"] == "1")
     docs = list(loader.lazy_load())
     assert [d.metadata["id"] for d in docs] == ["2"]
     assert docs[0].page_content == "<p>body 2 v5</p>"
@@ -119,7 +120,7 @@ def test_old_format_state_is_refetched_not_crashed(tmp_path):
 
 # --- client: retries and pagination
 
-def flaky(statuses, retry_after=None, sleeps=None):
+def flaky(statuses, retry_after=None, sleeps=None, jitter=lambda d: 0.0):
     it = iter(statuses)
 
     def handler(req):
@@ -127,14 +128,35 @@ def flaky(statuses, retry_after=None, sleeps=None):
         headers = {"Retry-After": retry_after} if retry_after and s == 429 else {}
         return httpx.Response(s, json={"results": [], "_links": {}}, headers=headers)
 
-    return ConfluenceClient(SITE, "e", "t", transport=httpx.MockTransport(handler), sleep=sleeps.append)
+    return ConfluenceClient(SITE, "e", "t", transport=httpx.MockTransport(handler),
+                            sleep=sleeps.append, jitter=jitter)
 
 
-def test_429_with_http_date_retry_after_is_retried_not_crashed():
+def http_date(seconds_from_now: float) -> str:
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    return format_datetime(datetime.now(timezone.utc) + timedelta(seconds=seconds_from_now), usegmt=True)
+
+
+def test_429_with_http_date_retry_after_is_honoured():
     sleeps: list[float] = []
-    client = flaky([429, 200], "Wed, 21 Oct 2026 07:28:00 GMT", sleeps)
+    client = flaky([429, 200], http_date(30), sleeps)
     assert list(client.list_page_versions()) == []
-    assert len(sleeps) == 1 and 0 < sleeps[0] <= 60
+    assert len(sleeps) == 1 and 27 <= sleeps[0] <= 30  # the date, not the 2 s backoff
+
+
+def test_http_date_retry_after_is_capped_and_a_past_date_means_no_wait():
+    far, past = [], []
+    list(flaky([429, 200], http_date(3600), far).list_page_versions())
+    list(flaky([429, 200], http_date(-3600), past).list_page_versions())
+    assert far == [60.0] and past == [0.0]
+
+
+def test_garbage_retry_after_falls_back_to_backoff():
+    sleeps: list[float] = []
+    list(flaky([429, 200], "soon", sleeps).list_page_versions())
+    assert sleeps == [1.0]
 
 
 @pytest.mark.parametrize("header,expected", [("5", 5.0), ("9999", 60.0)])
@@ -142,6 +164,13 @@ def test_numeric_retry_after_is_honoured_and_capped(header, expected):
     sleeps: list[float] = []
     list(flaky([429, 200], header, sleeps).list_page_versions())
     assert sleeps == [expected]
+
+
+def test_jitter_is_added_to_the_wait_and_the_cap_still_holds():
+    ten, sixty = [], []
+    list(flaky([429, 429, 200], "10", ten, jitter=lambda d: d * 0.1).list_page_versions())
+    list(flaky([429, 200], "60", sixty, jitter=lambda d: d * 0.1).list_page_versions())
+    assert ten == [11.0, 11.0] and sixty == [60.0]  # 60 + 10% is capped back to 60
 
 
 def test_persistent_5xx_raises_and_does_not_sleep_after_the_last_attempt():
