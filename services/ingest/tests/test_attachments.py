@@ -251,7 +251,8 @@ def test_deleted_attachment_removed_and_logged(tmp_path):
     att_dir = tmp_path / "raw" / "attachments"
     assert not (att_dir / "att2.json").exists()
     assert not (att_dir / "att2.bin").exists()
-    assert json.loads((att_dir / "_deleted.jsonl").read_text().strip()) == {"id": "att2"}
+    tomb = json.loads((att_dir / "_deleted.jsonl").read_text().strip())
+    assert tomb["id"] == "att2" and tomb["reason"] == "not_in_listing" and "at" in tomb
 
 
 def test_empty_listing_does_not_mass_delete(tmp_path):
@@ -274,6 +275,8 @@ def test_403_download_failure_continues_run_and_records_skip_not_url(tmp_path, c
     and no signed URL/token substring should be observable anywhere (exception text or stderr)."""
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/wiki/api/v2/spaces"):
+            return httpx.Response(200, json={})  # the canary after a 403 passes
         if req.url.path == "/wiki/api/v2/attachments":
             return httpx.Response(200, json={
                 "results": [att_obj("att1"), att_obj("att2")], "_links": {},
@@ -309,6 +312,8 @@ def test_404_download_failure_removes_stale_files_on_disk(tmp_path):
     assert (att_dir / "att1.json").exists() and (att_dir / "att1.bin").exists()
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/wiki/api/v2/spaces"):
+            return httpx.Response(200, json={})  # canary passes: the 404 is about the file
         if req.url.path == "/wiki/api/v2/attachments":
             return httpx.Response(200, json={"results": [att_obj("att1", version=2)], "_links": {}})
         return httpx.Response(404, content=b"not found")

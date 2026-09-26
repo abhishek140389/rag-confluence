@@ -1,14 +1,31 @@
 """Confluence Cloud REST v2 client. Read-only."""
 from __future__ import annotations
 
+import random
 import time
 from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 
 PAGE_LIMIT = 100
 ATTEMPTS = 4
 MAX_DELAY = 60.0
+
+
+class AuthFailed(Exception):
+    """401, 403 (or a 404 on the canary space): the token or its access is bad. Carries only the
+    status code. A run that sees this aborts and deletes nothing."""
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"auth failed: {status_code}")
+
+
+class NotFound(Exception):
+    """404 on a page or listing call. Never proof of deletion by itself: the caller re-runs the
+    canary, and only a passing canary makes it evidence."""
 
 
 class AttachmentTooLarge(Exception):
@@ -35,9 +52,11 @@ class ConfluenceClient:
         api_token: str,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        jitter: Callable[[float], float] = lambda delay: random.uniform(0.0, 0.1 * delay),
     ) -> None:
         self._site = base_url.rstrip("/")
         self._sleep = sleep
+        self._jitter = jitter  # extra wait for a delay; injectable so tests are deterministic
         self._http = httpx.Client(
             auth=(email, api_token),
             transport=transport,
@@ -48,26 +67,53 @@ class ConfluenceClient:
     def close(self) -> None:
         self._http.close()
 
-    @staticmethod
-    def _delay(resp: httpx.Response, attempt: int) -> float:
-        """Retry-After seconds if numeric, else exponential backoff (the header may be an HTTP-date)."""
-        try:
-            delay = float(resp.headers["Retry-After"])
-        except (KeyError, ValueError):
-            delay = 2.0**attempt
-        return max(0.0, min(delay, MAX_DELAY))
+    def _delay(self, resp: httpx.Response, attempt: int) -> float:
+        """Retry-After (seconds or an HTTP-date) if usable, else exponential backoff; up to 10%
+        jitter so parallel clients do not retry in step; capped at MAX_DELAY after the jitter."""
+        raw = resp.headers.get("Retry-After")
+        delay = 2.0**attempt
+        if raw is not None:
+            try:
+                delay = float(raw)
+            except ValueError:
+                try:
+                    when = parsedate_to_datetime(raw)
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    delay = (when - datetime.now(timezone.utc)).total_seconds()
+                except (TypeError, ValueError):
+                    pass
+        delay = max(0.0, delay)
+        return min(delay + self._jitter(delay), MAX_DELAY)
 
-    def _get(self, url: str, params: dict | None = None) -> dict:
+    def _request(self, url: str, params: dict | None = None) -> httpx.Response:
+        """GET with retries on 429 and 5xx; returns the last response, whatever its status."""
         for attempt in range(ATTEMPTS):
             resp = self._http.get(url, params=params)
-            if resp.status_code == 429 or resp.status_code >= 500:
-                if attempt < ATTEMPTS - 1:
-                    self._sleep(self._delay(resp, attempt))
+            if (resp.status_code == 429 or resp.status_code >= 500) and attempt < ATTEMPTS - 1:
+                self._sleep(self._delay(resp, attempt))
                 continue
-            resp.raise_for_status()
-            return resp.json()
-        resp.raise_for_status()
+            return resp
         raise RuntimeError("unreachable")
+
+    def _get(self, url: str, params: dict | None = None) -> dict:
+        resp = self._request(url, params)
+        if resp.status_code in (401, 403):
+            raise AuthFailed(resp.status_code)
+        if resp.status_code == 404:
+            raise NotFound(url)
+        resp.raise_for_status()
+        return resp.json()
+
+    def canary(self, space_id: str | None = None) -> None:
+        """Cheap authenticated read that must succeed before ingest trusts anything else it sees.
+        GET the configured space (or, with no space configured, a one-item space listing). 401, 403
+        and 404 raise AuthFailed; 429 and 5xx that survive the retries raise HTTPStatusError."""
+        url = f"{self._site}/wiki/api/v2/spaces" + (f"/{space_id}" if space_id else "")
+        resp = self._request(url, None if space_id else {"limit": 1})
+        if resp.status_code in (401, 403, 404):
+            raise AuthFailed(resp.status_code)
+        resp.raise_for_status()
 
     def _paginate(self, url: str, params: dict | None) -> Iterator[dict]:
         """Yield every result across a `_links.next`-cursor pagination, following relative or
@@ -127,6 +173,8 @@ class ConfluenceClient:
                         self._sleep(self._delay(resp, attempt))
                         continue
                     raise AttachmentDownloadError(resp.status_code) from None
+                if resp.status_code == 401:
+                    raise AuthFailed(401) from None  # bad credentials: abort the run, not a skip
                 if resp.status_code >= 400:
                     # Never resp.raise_for_status() here: its default HTTPStatusError message
                     # embeds the full request URL, which carries the signed download token.
