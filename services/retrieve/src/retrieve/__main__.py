@@ -194,7 +194,9 @@ def _serve_inputs(inputs: dict) -> dict:
 def _serve_outputs(outputs: dict | None) -> dict:
     if outputs is None:  # the handler raised
         return {}
-    return {**safe_kv(chunk_ids=[h["chunk_id"] for h in outputs["hits"]]),
+    hits = outputs["hits"]
+    return {**safe_kv(hit_count=len(hits), top_chunk_id=hits[0]["chunk_id"] if hits else None,
+                      chunk_ids=[h["chunk_id"] for h in hits]),
             **with_text("full", chunk_text=[h["text"] for h in outputs["hits"]])}
 
 

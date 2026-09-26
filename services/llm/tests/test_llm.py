@@ -288,3 +288,17 @@ def test_param_validation_and_botocore_errors_never_echo_text(caplog):
     blob = str(out) + str(out2) + " ".join(r.getMessage() for r in caplog.records)
     assert "MARKER_PV" not in blob and "MARKER_EP" not in blob
     assert "EndpointConnectionError" in out2["message"]
+
+
+def test_outputs_carry_usage_metadata_with_totals_and_keep_existing_fields():
+    o = m._outputs(complete(REQ, FakeBedrock(), CFG))
+    assert o["usage_metadata"] == {"input_tokens": 7, "output_tokens": o["output_tokens"],
+                                   "total_tokens": 7 + o["output_tokens"]}
+    assert o["input_tokens"] == 7 and "text" not in o  # ids level: still no reply text
+
+
+def test_complete_sets_provider_and_model_metadata_on_the_run(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(m, "set_run_metadata", lambda **kw: seen.update(kw))
+    complete(REQ, FakeBedrock(), CFG)
+    assert seen == {"ls_provider": "amazon_bedrock", "ls_model_name": MODEL}

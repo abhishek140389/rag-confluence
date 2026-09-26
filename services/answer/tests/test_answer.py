@@ -401,3 +401,12 @@ def test_eight_large_blocks_trim_whole_lowest_ranked_first():
     hits = [hit(i, text=chr(96 + i) * 5000) for i in range(1, 9)]
     _, user, used = build_prompt("Q", hits, 12000)
     assert [h["chunk_id"] for h in used] == ["c1", "c2"] and "c" * 5000 not in user
+
+
+def test_answer_outputs_lead_with_refusal_fields_and_stay_id_safe(monkeypatch):
+    monkeypatch.delenv("LANGSMITH_PAYLOAD", raising=False)
+    out = A._answer({**REQ, "question": "SECRETQUESTION?"}, Fake(hits=[], reply="x").deps(), CFG)
+    outs = A._answer_outputs(out)
+    assert list(outs)[:4] == ["refused", "refusal_reason", "cited_page_ids", "top_score"]
+    assert outs["refused"] is True and outs["refusal_reason"] and outs["top_score"] is None
+    assert "SECRET" not in json.dumps(outs)

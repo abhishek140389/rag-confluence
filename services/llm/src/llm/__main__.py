@@ -22,7 +22,7 @@ from botocore.exceptions import (BotoCoreError, ClientError, CredentialRetrieval
                                  TokenRetrievalError, UnauthorizedSSOTokenError)
 from rag_common import ValidationError
 from rag_common.http import Route, UpstreamError, serve
-from rag_common.tracing import flush, safe_kv, traced, with_text
+from rag_common.tracing import flush, safe_kv, set_run_metadata, traced, with_text
 
 log = logging.getLogger("llm")
 
@@ -99,8 +99,10 @@ def _inputs(i: dict) -> dict:
 def _outputs(o: dict | None) -> dict:
     if o is None:  # the traced call raised
         return {}
-    return {**safe_kv(stop_reason=o["stop_reason"], input_tokens=o["usage"]["input_tokens"],
-                      output_tokens=o["usage"]["output_tokens"], latency_ms=o["latency_ms"]),
+    tin, tout = o["usage"]["input_tokens"], o["usage"]["output_tokens"]
+    return {**safe_kv(stop_reason=o["stop_reason"], input_tokens=tin, output_tokens=tout, latency_ms=o["latency_ms"],
+                      # the key LangSmith reads to fill Total Tokens (and Cost, once the model has a price)
+                      usage_metadata={"input_tokens": tin, "output_tokens": tout, "total_tokens": tin + tout}),
             **with_text("full", text=o["text"])}
 
 
@@ -109,6 +111,7 @@ def complete(req: dict, client, cfg: LlmConfig) -> dict:
     """llm_request.v1 -> llm_response.v1. Raises UpstreamError for every Bedrock failure."""
     rid, purpose, model_id = req.get("request_id") or uuid.uuid4().hex, req["purpose"], cfg.model_for(req["purpose"])
     t0, status, stop, tin, tout = time.monotonic(), 200, "", 0, 0
+    set_run_metadata(ls_provider="amazon_bedrock", ls_model_name=model_id)
     try:
         try:
             r = client.converse(

@@ -151,9 +151,11 @@ def _answer_outputs(outputs: tuple[dict, dict] | None) -> dict:
     if outputs is None:  # the traced call raised
         return {}
     resp, meta = outputs
+    # leads with what a reader of the LangSmith row wants first; meta holds mode and top_score
     return {**safe_kv(refused=resp["refused"], refusal_reason=resp.get("refusal_reason"),
-                      cited_page_ids=[c["page_id"] for c in resp["citations"]], prompt_version=resp["prompt_version"],
-                      timings=resp["timings_ms"], **meta),
+                      cited_page_ids=[c["page_id"] for c in resp["citations"]], top_score=meta["top_score"],
+                      prompt_version=resp["prompt_version"], timings=resp["timings_ms"],
+                      **{k: v for k, v in meta.items() if k != "top_score"}),
             **with_text("full", answer=resp["answer"])}
 
 

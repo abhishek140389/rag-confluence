@@ -15,7 +15,7 @@ llm is a thin HTTP wrapper around Bedrock's Converse API. It holds no prompts: `
 
 **Logging:** one `llm.call` line per request: `llm.call request_id= purpose= model_id= stop_reason= input_tokens= output_tokens= ms= status=` on logger `llm`. Never question text or reply text.
 
-**Tracing:** when `LANGSMITH_TRACING=true`, the `llm.converse` span records ids and token counts only (under the default `LANGSMITH_PAYLOAD=ids`). `LANGSMITH_PAYLOAD=full` would send system text, messages and reply text to LangSmith (US region unless `LANGSMITH_ENDPOINT` is set), so leave it at ids for real data.
+**Tracing:** when `LANGSMITH_TRACING=true`, the `llm.converse` span records ids and token counts only (under the default `LANGSMITH_PAYLOAD=ids`). `LANGSMITH_PAYLOAD=full` would send system text, messages and reply text to LangSmith (US region unless `LANGSMITH_ENDPOINT` is set), so leave it at ids for real data. The span also returns `usage_metadata` (input, output, total tokens) and sets run metadata `ls_provider=amazon_bedrock` and `ls_model_name=<model id>`, so LangSmith fills Total Tokens. Cost stays 0 until you add a price for that model id in LangSmith (Settings, model pricing; a UI step). The span nests under the caller's `answer.answer` run through the `langsmith-trace` and `baggage` headers (see the `rag_common/tracing.py` docstring). Verify: after a live question, one trace with `llm.converse` under `answer.answer`, showing tokens and model.
 
 Run: `uv run --package rag-llm python -m llm serve --port 8002` (default 127.0.0.1:8002, threaded, no login) or `uv run --package rag-llm python -m llm ask "prompt"` (manual smoke test, prints result then `llm.call` line).
 

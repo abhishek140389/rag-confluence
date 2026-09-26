@@ -11,6 +11,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Callable
 
@@ -18,6 +19,7 @@ import httpx
 from jsonschema import ValidationError
 
 from rag_common import check
+from rag_common.tracing import adopt_parent, trace_headers
 
 log = logging.getLogger("rag.http")
 MAX_BODY = 64 * 1024
@@ -49,8 +51,10 @@ def _where(e: ValidationError) -> str:
     return f"{path} violates {e.validator}"
 
 
-def dispatch(routes: dict[str, Route], method: str, path: str, body: bytes, service: str = "svc") -> tuple[int, dict]:
-    """routes is keyed "POST /search". GET /health is built in. Returns (status, json-able dict)."""
+def dispatch(routes: dict[str, Route], method: str, path: str, body: bytes, service: str = "svc",
+             headers: Mapping[str, str] | None = None) -> tuple[int, dict]:
+    """routes is keyed "POST /search". GET /health is built in. Returns (status, json-able dict).
+    `headers` (optional) carries the caller's LangSmith trace headers so the handler nests under them."""
     t0 = time.monotonic()
     request_id, label = uuid.uuid4().hex, "unmatched"
     if (method, path) == ("GET", "/health"):
@@ -59,13 +63,13 @@ def dispatch(routes: dict[str, Route], method: str, path: str, body: bytes, serv
         status, out = _error(404, "invalid_request", "no such route", request_id)
     else:
         label = path
-        status, out, request_id = _run(route, body, request_id)
+        status, out, request_id = _run(route, body, request_id, headers)
     log.info("http service=%s route=%s request_id=%s status=%d ms=%d",
              service, label, request_id, status, (time.monotonic() - t0) * 1000)
     return status, out
 
 
-def _run(route: Route, body: bytes, request_id: str) -> tuple[int, dict, str]:
+def _run(route: Route, body: bytes, request_id: str, headers: Mapping[str, str] | None = None) -> tuple[int, dict, str]:
     if len(body) > MAX_BODY:
         return (*_error(413, "invalid_request", f"body over {MAX_BODY} bytes", request_id), request_id)
     if route.request_contract is None:
@@ -83,7 +87,8 @@ def _run(route: Route, body: bytes, request_id: str) -> tuple[int, dict, str]:
             return (*_error(400, "invalid_request", f"{route.request_contract}: {_where(e)}", request_id), request_id)
     req = {**req, "request_id": request_id}
     try:
-        resp = route.handler(req)
+        with adopt_parent(headers):
+            resp = route.handler(req)
     except UpstreamError as e:
         return (*_error(e.status, e.code, e.message, request_id), request_id)
     except Exception as e:  # noqa: BLE001 - last line of defence; only the type is logged, it may hold user text
@@ -129,7 +134,7 @@ def make_server(routes: dict[str, Route], host: str = "127.0.0.1", port: int = 0
             except OSError:  # read timed out or the client vanished
                 self.close_connection = True
                 return
-            status, out = dispatch(routes, method, self.path, body, service)
+            status, out = dispatch(routes, method, self.path, body, service, self.headers)
             self._reply(status, out, close=n > MAX_BODY)
 
         def do_GET(self) -> None:
@@ -165,7 +170,7 @@ def post_json(url: str, body: dict, request_contract: str, response_contract: st
     except ValidationError as e:
         raise ValueError(f"outgoing {request_contract}: {_where(e)}") from e
     try:
-        r = (client or httpx).post(url, json=body, timeout=timeout)
+        r = (client or httpx).post(url, json=body, timeout=timeout, **({"headers": h} if (h := trace_headers()) else {}))
     except httpx.TransportError as e:
         raise UpstreamError(503, "upstream_unavailable", f"cannot reach {url}: {type(e).__name__}") from e
     if r.status_code >= 300:

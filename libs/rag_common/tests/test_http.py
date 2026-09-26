@@ -277,3 +277,34 @@ def test_get_route_over_a_real_socket():
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- trace propagation (T1)
+
+def test_post_json_adds_trace_headers_only_when_tracing_supplies_them(monkeypatch):
+    seen = []
+    c = client(lambda req: seen.append(dict(req.headers)) or httpx.Response(200, json=RESP))
+    post_json("http://x/complete", REQ, "answer_request.v1", "llm_response.v1", client=c)
+    assert "langsmith-trace" not in seen[0] and "baggage" not in seen[0]  # off: no header
+    monkeypatch.setattr("rag_common.http.trace_headers", lambda: {"langsmith-trace": "t1", "baggage": "b1"})
+    post_json("http://x/complete", REQ, "answer_request.v1", "llm_response.v1", client=c)
+    assert seen[1]["langsmith-trace"] == "t1" and seen[1]["baggage"] == "b1"
+
+
+def test_dispatch_passes_the_caller_headers_to_adopt_parent(monkeypatch):
+    got = []
+    import contextlib
+    monkeypatch.setattr("rag_common.http.adopt_parent", lambda h: got.append(h) or contextlib.nullcontext())
+    hdrs = {"langsmith-trace": "t1"}
+    status, _ = dispatch(llm_routes(lambda r: RESP), "POST", "/complete", json.dumps(REQ).encode(), "svc", hdrs)
+    assert status == 200 and got == [hdrs]
+    assert dispatch(llm_routes(lambda r: RESP), "POST", "/complete", json.dumps(REQ).encode())[0] == 200  # no headers
+
+
+def test_real_server_reads_trace_headers_off_the_wire(monkeypatch):
+    got = []
+    import contextlib
+    monkeypatch.setattr("rag_common.http.adopt_parent", lambda h: got.append(h.get("langsmith-trace")) or contextlib.nullcontext())
+    with Running(llm_routes(lambda r: RESP)) as srv:
+        httpx.post(f"http://127.0.0.1:{srv.port}/complete", json=REQ, headers={"langsmith-trace": "t9"}, timeout=5)
+    assert got == ["t9"]
