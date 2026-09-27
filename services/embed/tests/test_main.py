@@ -345,6 +345,70 @@ def test_a_crash_inside_build_after_the_table_is_recreated_still_leaves_the_mani
     assert r2["result"] == "ok" and r2["counts"]["pages_embedded"] == 1
 
 
+# --- U7: main() accepts a build() that also returns a writer (the real build_store's shape) ------
+
+
+class RecordingWriter:
+    def __init__(self):
+        self.replace_calls = []
+        self.closed = 0
+
+    def replace_page(self, docs, new_ids, stale_ids):
+        self.replace_calls.append((list(docs), list(new_ids), list(stale_ids)))
+
+    def delete(self, ids):
+        pass
+
+    def close(self):
+        self.closed += 1
+
+
+def test_a_build_that_returns_a_4th_item_wires_it_as_run_s_writer(tmp_path):
+    """build_store (never faked here elsewhere; production only) returns a 4-tuple with an
+    AtomicWriter as the 4th item. main() must thread that through to run() as `writer`, so a real
+    run always writes atomically; a 3-tuple build() (every other test in this file) must keep
+    working exactly as before, with no writer."""
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    writer = RecordingWriter()
+    store = InMemoryVectorStore(Counting())
+    store.add_documents = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not use the plain path"))
+
+    def build(dsn, model_name):
+        return store, (lambda t: len(t.split())), False, writer
+
+    report = tmp_path / "report.json"
+    code = main(["--report", str(report)], build=build, lock=fake_lock, exists=fake_exists)
+
+    assert code == 0
+    assert len(writer.replace_calls) == 1
+    assert writer.closed == 1  # its whole lifetime is this one _build_and_run() call
+    assert load_report(report)["counts"]["pages_embedded"] == 1
+
+
+def test_the_writer_is_closed_even_when_run_raises(tmp_path):
+    """Review fix: writer.close() must run on the failure path too (a real AtomicWriter's engine
+    would otherwise leak a connection whenever a page's write call raises)."""
+
+    class CrashingWriter(RecordingWriter):
+        def replace_page(self, docs, new_ids, stale_ids):
+            raise RuntimeError("db down mid-run")
+
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    writer = CrashingWriter()
+    store = InMemoryVectorStore(Counting())
+
+    def build(dsn, model_name):
+        return store, (lambda t: len(t.split())), False, writer
+
+    # main() itself catches every exception (never lets a store failure crash the process, so the
+    # report still gets written); the crash still has to propagate up through _build_and_run()'s
+    # finally first, which is the thing this test actually pins.
+    code = main(["--report", str(tmp_path / "report.json")], build=build, lock=fake_lock, exists=fake_exists)
+
+    assert code == 1
+    assert writer.closed == 1
+
+
 def test_an_unchanged_file_that_starts_failing_validation_is_caught_on_the_next_main_call(tmp_path, monkeypatch):
     """A page embeds fine once. The identical file later starts failing validation (simulated here
     via a patched redact, standing in for a tightened pattern or a contract change). Before the
