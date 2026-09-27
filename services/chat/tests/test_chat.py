@@ -432,7 +432,8 @@ def _child_envs(stack, fakestack, dotenv, caller=None):
 
 DOTENV = ("CONFLUENCE_API_TOKEN=sentinel-confluence-token\nCONFLUENCE_EMAIL=you@example.com\n"
           "LANGSMITH_API_KEY=sentinel-langsmith-key\nAWS_PROFILE=demo\nSTRAY_SETTING=stray\n"
-          "CHAT_USER_REF=tester\nDATABASE_URL=postgresql://u@127.0.0.1/db\n")
+          "CHAT_USER_REF=tester\nDATABASE_URL=postgresql://u@127.0.0.1/db\n"
+          "RETRIEVE_PRINCIPAL=account:test-owner\nRETRIEVE_ACL_MAX_AGE_S=900\nACL_PSEUDONYM_KEY=test-pseudonym-key\n")
 
 
 def test_children_get_only_their_allowlisted_env(stack, fakestack):
@@ -446,6 +447,9 @@ def test_children_get_only_their_allowlisted_env(stack, fakestack):
     assert {n for n, e in envs.items() if "LANGSMITH_API_KEY" in e} == {"retrieve", "llm", "answer"}
     assert {n for n, e in envs.items() if "AWS_PROFILE" in e} == {"llm"}
     assert {n for n, e in envs.items() if "DATABASE_URL" in e} == {"retrieve"}
+    for k in ("RETRIEVE_PRINCIPAL", "RETRIEVE_ACL_MAX_AGE_S", "ACL_PSEUDONYM_KEY"):  # the access settings: retrieve only
+        assert {n for n, e in envs.items() if k in e} == {"retrieve"}
+    assert envs["retrieve"]["RETRIEVE_PRINCIPAL"] == "account:test-owner"
     assert "PATH" in envs["chat-ui"]  # base keys still pass
     data_dir = Path(fakestack[0]["DATA_DIR"])
     assert envs["retrieve"]["DATA_DIR"] == str(data_dir) and envs["answer"]["DATA_DIR"] == str(data_dir)

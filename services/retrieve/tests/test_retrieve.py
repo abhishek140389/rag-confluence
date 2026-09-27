@@ -3,32 +3,48 @@ import json
 import pytest
 from langchain_core.documents import Document
 
-from retrieve.__main__ import Backends, keyword_query, main, retrieve, rrf
+from retrieve.__main__ import AclView, Backends, keyword_query, main, retrieve, rrf
+from rag_common.acl import Snapshot
 
 
-def doc(chunk_id, text="t"):
+class OpenAcl:
+    """Test guard that allows every page id it is told about at version 3 (real snapshots: test_acl.py)."""
+    ref = "open"
+
+    def __init__(self, *page_ids):
+        self.page_ids = page_ids
+
+    def current(self):
+        pages = {p: {"version": 3} for p in self.page_ids}
+        return AclView(Snapshot({"pages": pages}), frozenset(pages), 0.0)
+
+
+ALL_PAGES = tuple(str(i) for i in range(0, 100))
+
+
+def doc(chunk_id, text="t", version=3):
     return Document(page_content=text, metadata={"chunk_id": chunk_id, "page_id": chunk_id.split(":")[0],
-                                                 "heading_path": ["T", "H"],
+                                                 "heading_path": ["T", "H"], "version": version,
                                                  "title": "T", "url": f"https://x/{chunk_id.split(':')[0]}"})
 
 
-def backends(vector=(), keyword=(), rerank=None):
-    """Fakes that honour k like the real ones do, and record how they were called."""
+def backends(vector=(), keyword=(), rerank=None, acl=None):
+    """Fakes that honour k and the allowed set like the real ones do, and record how they were called."""
     calls = {"vector": [], "keyword": [], "rerank": []}
 
-    def v(q, k):
+    def v(q, k, allowed):
         calls["vector"].append((q, k))
-        return [doc(c) for c in vector][:k]
+        return [doc(c) for c in vector if c.split(":")[0] in allowed][:k]
 
-    def kw(q, k):
+    def kw(q, k, allowed):
         calls["keyword"].append((q, k))
-        return [doc(c) for c in keyword][:k]
+        return [doc(c) for c in keyword if c.split(":")[0] in allowed][:k]
 
     def rr(q, docs):
         calls["rerank"].append([d.metadata["chunk_id"] for d in docs])
         return rerank(docs)
 
-    return Backends(vector=v, keyword=kw, rerank=rr if rerank else None), calls
+    return Backends(vector=v, keyword=kw, acl=acl or OpenAcl(*ALL_PAGES), rerank=rr if rerank else None), calls
 
 
 def ids(hits):
@@ -183,7 +199,7 @@ def test_keyword_query_drops_absurdly_long_words_and_words_with_no_letters_or_di
 
 def test_a_contract_invalid_result_is_a_clean_error_naming_the_question(tmp_path, capsys):
     write_golden(tmp_path, [("q1", "some question text")])
-    b, _ = backends(vector=["abc:0:0"])  # page id "abc" breaks retrieval_result.v1
+    b, _ = backends(vector=["abc:0:0"], acl=OpenAcl("abc"))  # page id "abc" breaks retrieval_result.v1
     assert main(["run", "--data-dir", str(tmp_path), "--mode", "vector"], make_backends=lambda *a, **k: b) == 2
     assert "q1" in capsys.readouterr().err
     assert not (tmp_path / "retrieval").exists()  # nothing half-written
@@ -310,9 +326,9 @@ def test_traced_functions_are_genuinely_undecorated_when_tracing_is_off_at_impor
 def test_keyword_search_sql_errors_never_expose_the_question_words_in_the_engine():
     from retrieve.__main__ import build_backends
 
-    b = build_backends("sqlite:///:memory:", "keyword")  # sqlite lacks to_tsquery/@@: guaranteed error
+    b = build_backends("sqlite:///:memory:", "keyword", acl=OpenAcl())  # sqlite lacks to_tsquery/@@: guaranteed error
     with pytest.raises(Exception) as exc_info:
-        b.keyword("reset | password | secret", 20)
+        b.keyword("reset | password | secret", 20, frozenset({"1"}))
     assert "reset" not in str(exc_info.value)
     assert "password" not in str(exc_info.value)
     assert "secret" not in str(exc_info.value)
@@ -356,8 +372,8 @@ def test_empty_title_falls_back_to_page_title_and_empty_url_skips_the_hit_not_th
     b, _ = backends(vector=["1:0:0", "2:0:0", "3:0:0"])
     real = b.vector
 
-    def patched(q, k):
-        ds = real(q, k)
+    def patched(q, k, allowed):
+        ds = real(q, k, allowed)
         ds[0].metadata["title"] = ""    # title lost; heading_path[0] is the page title
         ds[1].metadata["url"] = ""      # cannot be cited
         return ds
@@ -395,12 +411,13 @@ def test_search_order_matches_retrieve_run_for_every_mode():
 
 
 def test_keyword_row_mapper_puts_url_and_title_in_metadata():
-    row = ("5:1:0", "body", "5", "https://x/5", "Five", '{"heading_path": ["Five", "H"], "chunk_idx": 0}')
+    row = ("5:1:0", "body", "5", "https://x/5", "Five", '{"heading_path": ["Five", "H"], "chunk_idx": 0}', 4)
     d = keyword_row_to_doc(row)
     assert d.metadata["url"] == "https://x/5" and d.metadata["title"] == "Five"
     assert d.metadata["heading_path"] == ["Five", "H"] and d.metadata["chunk_id"] == "5:1:0"
     assert hit_from(d, 1.0)["url"] == "https://x/5"
-    assert keyword_row_to_doc(("a", "b", "1", "u", "t", {"k": 1})).metadata["k"] == 1  # jsonb already a dict
+    assert d.metadata["version"] == 4
+    assert keyword_row_to_doc(("a", "b", "1", "u", "t", {"k": 1}, 2)).metadata["k"] == 1  # jsonb already a dict
 
 
 def test_keyword_sql_selects_url_and_title_in_the_order_the_mapper_reads():
