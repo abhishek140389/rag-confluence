@@ -24,6 +24,8 @@ packages = ["src/embed"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+markers = ["pg: needs a real Postgres (opt-in: `uv run pytest -m pg`); skipped by default"]
+addopts = "-m 'not pg'"
 
 # Own environment on purpose: sentence-transformers makes langchain_text_splitters take ~4s to import,
 # which would slow every other service's gate tests if they shared one venv.

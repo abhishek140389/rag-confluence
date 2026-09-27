@@ -6,6 +6,8 @@ dependencies = [
     "langchain-postgres>=0.0.18",
     "langchain-huggingface>=1.0",
     "sentence-transformers>=3",
+    "sqlalchemy>=2",
+    "psycopg[binary]>=3",
 ]
 
 [dependency-groups]

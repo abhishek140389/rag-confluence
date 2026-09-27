@@ -1434,14 +1434,18 @@ source = { editable = "../../libs/rag_store" }
 dependencies = [
     { name = "langchain-huggingface" },
     { name = "langchain-postgres" },
+    { name = "psycopg", extra = ["binary"] },
     { name = "sentence-transformers" },
+    { name = "sqlalchemy" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "langchain-huggingface", specifier = ">=1.0" },
     { name = "langchain-postgres", specifier = ">=0.0.18" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3" },
     { name = "sentence-transformers", specifier = ">=3" },
+    { name = "sqlalchemy", specifier = ">=2" },
 ]
 
 [package.metadata.requires-dev]
