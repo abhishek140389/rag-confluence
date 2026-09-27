@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "index_status",
+  "description": "refresh -> operators and later readers: generated on demand from data/refresh/state.json, data/acl/acl.json and data/refresh/history.jsonl (none of which is this document itself; no file at this exact shape is ever persisted), served at GET /status and printed by `refresh status --json`. Freshness and health of the index as last recorded by the refresh worker. Ids, counts and times only: no titles, emails, paths, hosts or pids. Advancing fields (jobs.*.last_ok_at, content_watermark, reconciled_at, counts, lag) change only after a job fully succeeds; bookkeeping fields (last_run_at, consecutive_failures, last_failure, backoff, auth_failed_since, current, dirty, reindex_pending) change on every run. acl_synced_at mirrors data/acl/acl.json synced_at. content_watermark: started_at of the ingest stage of the last fully successful delta, reconcile or rebuild (everything visible in Confluence then is indexed). state is derived at generated_at from the other fields and thresholds: auth_failed, else failing, else stale, else ok. Unknown values are omitted, never null. version=1",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "state", "dirty", "reindex_pending", "jobs", "backoff", "thresholds", "lag", "counts"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 1 },
+    "generated_at": { "$ref": "#/$defs/ts" },
+    "state": { "enum": ["ok", "stale", "failing", "auth_failed"] },
+    "dirty": { "type": "boolean" },
+    "reindex_pending": { "type": "integer", "minimum": 0 },
+    "content_watermark": { "$ref": "#/$defs/ts" },
+    "acl_synced_at": { "$ref": "#/$defs/ts" },
+    "reconciled_at": { "$ref": "#/$defs/ts" },
+    "auth_failed_since": { "$ref": "#/$defs/ts" },
+    "current": {
+      "type": "object",
+      "required": ["job", "run_id", "started_at"],
+      "additionalProperties": false,
+      "properties": {
+        "job": { "$ref": "#/$defs/job_name" },
+        "run_id": { "$ref": "#/$defs/run_id" },
+        "stage": { "$ref": "#/$defs/stage" },
+        "started_at": { "$ref": "#/$defs/ts" }
+      }
+    },
+    "jobs": {
+      "type": "object",
+      "required": ["acl", "delta", "reindex", "reconcile", "rebuild"],
+      "additionalProperties": false,
+      "properties": {
+        "acl": { "$ref": "#/$defs/job" },
+        "delta": { "$ref": "#/$defs/job" },
+        "reindex": { "$ref": "#/$defs/job" },
+        "reconcile": { "$ref": "#/$defs/job" },
+        "rebuild": { "$ref": "#/$defs/job" }
+      }
+    },
+    "backoff": {
+      "type": "object",
+      "required": ["confluence", "db"],
+      "additionalProperties": false,
+      "properties": {
+        "confluence": { "$ref": "#/$defs/family" },
+        "db": { "$ref": "#/$defs/family" }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "required": ["acl_stale_s", "delta_stale_s", "reconcile_stale_s"],
+      "additionalProperties": false,
+      "properties": {
+        "acl_stale_s": { "type": "integer", "minimum": 1 },
+        "delta_stale_s": { "type": "integer", "minimum": 1 },
+        "reconcile_stale_s": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "lag": {
+      "type": "object",
+      "required": ["window_days", "pages", "target_p95_s"],
+      "additionalProperties": false,
+      "properties": {
+        "window_days": { "type": "integer", "minimum": 1, "maximum": 35 },
+        "pages": { "type": "integer", "minimum": 0 },
+        "p50_s": { "type": "integer", "minimum": 0 },
+        "p95_s": { "type": "integer", "minimum": 0 },
+        "max_s": { "type": "integer", "minimum": 0 },
+        "target_p95_s": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^(ingest_(full|acl|delta|pages)|embed_(run|verify|rebuild))(?![\\s\\S])": {
+          "type": "object",
+          "required": ["run_id", "finished_at", "values"],
+          "additionalProperties": false,
+          "properties": {
+            "run_id": { "$ref": "#/$defs/run_id" },
+            "finished_at": { "$ref": "#/$defs/ts" },
+            "values": {
+              "type": "object",
+              "additionalProperties": false,
+              "patternProperties": {
+                "^[a-z][a-z0-9_]{0,39}(?![\\s\\S])": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "ts": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])" },
+    "run_id": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z-(acl|delta|reindex|reconcile|rebuild)-[0-9a-f]{6}(?![\\s\\S])" },
+    "job_name": { "enum": ["acl", "delta", "reindex", "reconcile", "rebuild"] },
+    "stage": { "enum": ["ingest", "parse", "extract", "chunk", "embed"] },
+    "job": {
+      "type": "object",
+      "required": ["consecutive_failures"],
+      "additionalProperties": false,
+      "properties": {
+        "last_run_at": { "$ref": "#/$defs/ts" },
+        "last_ok_at": { "$ref": "#/$defs/ts" },
+        "next_run_at": { "$ref": "#/$defs/ts" },
+        "consecutive_failures": { "type": "integer", "minimum": 0 },
+        "last_failure": {
+          "type": "object",
+          "required": ["at", "run_id", "stage", "reason"],
+          "additionalProperties": false,
+          "properties": {
+            "at": { "$ref": "#/$defs/ts" },
+            "run_id": { "$ref": "#/$defs/run_id" },
+            "stage": { "$ref": "#/$defs/stage" },
+            "reason": { "enum": ["failed", "auth_failed", "rate_limited", "db_unavailable", "mass_delete_refused", "config_error", "timeout", "killed", "report_missing", "report_invalid", "spawn_failed"] },
+            "exit_code": { "type": "integer" }
+          }
+        }
+      }
+    },
+    "family": {
+      "type": "object",
+      "required": ["failures"],
+      "additionalProperties": false,
+      "properties": {
+        "failures": { "type": "integer", "minimum": 0 },
+        "until": { "$ref": "#/$defs/ts" },
+        "reason": { "enum": ["rate_limited", "db_unavailable"] }
+      }
+    }
+  }
+}

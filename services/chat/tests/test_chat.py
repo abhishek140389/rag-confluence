@@ -190,7 +190,7 @@ def test_dry_run_plan_and_absolute_data_dir(stack):
     assert r.returncode == 0, r.stderr
     assert f"DATA_DIR={stack.root}/rel/data" in r.stdout  # relative DATA_DIR made absolute
     for s in ("retrieve serve --mode hybrid --port 8001", "llm serve --port 8002", "answer serve --port 8003",
-              "chat serve --port 8004", "[chat-ui]", "up -d"):
+              "chat serve --port 8004", "refresh serve --port 8005", "[chat-ui]", "[refresh]", "up -d"):
         assert s in r.stdout
 
 
@@ -283,7 +283,8 @@ def fakestack(stack, tmp_path):
         (bin_ / name).write_text(body); (bin_ / name).chmod(0o755)
     env = {"PATH": f"{bin_}:/usr/bin:/bin", "MARK": str(mark), "DATA_DIR": str(tmp_path / "d"),
            "RETRIEVE_URL": "http://127.0.0.1:18001", "LLM_URL": "http://127.0.0.1:18002",
-           "ANSWER_URL": "http://127.0.0.1:18003", "CHAT_UI_URL": "http://127.0.0.1:18004", "WAIT_SECS": "10"}
+           "ANSWER_URL": "http://127.0.0.1:18003", "CHAT_UI_URL": "http://127.0.0.1:18004",
+           "REFRESH_URL": "http://127.0.0.1:18005", "WAIT_SECS": "10"}
     return env, mark
 
 
@@ -413,7 +414,7 @@ def test_start_refuses_when_port_already_answers(stack, fakestack):
 
 SENTINELS = {"CONFLUENCE_API_TOKEN": "sentinel-confluence-token", "CONFLUENCE_EMAIL": "you@example.com",
              "LANGSMITH_API_KEY": "sentinel-langsmith-key"}
-PORTS = {"retrieve": 18001, "llm": 18002, "answer": 18003, "chat-ui": 18004}
+PORTS = {"retrieve": 18001, "llm": 18002, "answer": 18003, "chat-ui": 18004, "refresh": 18005}
 
 
 def _child_envs(stack, fakestack, dotenv, caller=None):
@@ -438,21 +439,25 @@ DOTENV = ("CONFLUENCE_API_TOKEN=sentinel-confluence-token\nCONFLUENCE_EMAIL=you@
 
 def test_children_get_only_their_allowlisted_env(stack, fakestack):
     envs = _child_envs(stack, fakestack, DOTENV)
-    blob = "\n".join(f"{k}={v}" for e in envs.values() for k, v in e.items())
-    for name, value in SENTINELS.items():  # the Confluence keys and values reach no server
+    blob = "\n".join(f"{k}={v}" for name, e in envs.items() for k, v in e.items() if name != "refresh")
+    for name, value in SENTINELS.items():  # the Confluence keys and values reach only refresh (its ingest child)
         if name.startswith("CONFLUENCE"):
-            assert all(name not in e for e in envs.values()) and value not in blob
+            assert all(name not in e for n, e in envs.items() if n != "refresh") and value not in blob
+    assert envs["refresh"]["CONFLUENCE_API_TOKEN"] == "sentinel-confluence-token"
+    assert envs["refresh"]["CONFLUENCE_EMAIL"] == "you@example.com"
     assert all("STRAY_SETTING" not in e for e in envs.values())  # allowlist, not denylist
     assert all("MARK" not in e for e in envs.values())
     assert {n for n, e in envs.items() if "LANGSMITH_API_KEY" in e} == {"retrieve", "llm", "answer"}
+    assert "LANGSMITH_API_KEY" not in envs["refresh"]  # refresh: no LANGSMITH_*, no AWS_*
     assert {n for n, e in envs.items() if "AWS_PROFILE" in e} == {"llm"}
-    assert {n for n, e in envs.items() if "DATABASE_URL" in e} == {"retrieve"}
+    assert {n for n, e in envs.items() if "DATABASE_URL" in e} == {"retrieve", "refresh"}
     for k in ("RETRIEVE_PRINCIPAL", "RETRIEVE_ACL_MAX_AGE_S", "ACL_PSEUDONYM_KEY"):  # the access settings: retrieve only
         assert {n for n, e in envs.items() if k in e} == {"retrieve"}
     assert envs["retrieve"]["RETRIEVE_PRINCIPAL"] == "account:test-owner"
     assert "PATH" in envs["chat-ui"]  # base keys still pass
     data_dir = Path(fakestack[0]["DATA_DIR"])
     assert envs["retrieve"]["DATA_DIR"] == str(data_dir) and envs["answer"]["DATA_DIR"] == str(data_dir)
+    assert envs["refresh"]["DATA_DIR"] == str(data_dir)
     assert "DATA_DIR" not in envs["chat-ui"] and "DATA_DIR" not in envs["llm"]
     assert envs["answer"]["RETRIEVE_URL"] == "http://127.0.0.1:18001" and envs["answer"]["LLM_URL"] == "http://127.0.0.1:18002"
     assert envs["chat-ui"]["ANSWER_URL"] == "http://127.0.0.1:18003" and envs["chat-ui"]["CHAT_USER_REF"] == "tester"
@@ -462,10 +467,14 @@ def test_key_only_in_callers_shell_is_not_passed_unless_allowlisted(stack, fakes
     caller = {"CONFLUENCE_API_TOKEN": "sentinel-confluence-token", "CONFLUENCE_EMAIL": "you@example.com",
               "SOME_CALLER_SECRET": "sentinel-caller-secret", "VIRTUAL_ENV": "/nowhere", "AWS_SESSION_TOKEN": "sentinel-aws"}
     envs = _child_envs(stack, fakestack, "ANSWER_MIN_SCORE=\n", caller)
-    for e in envs.values():
+    for name, e in envs.items():
+        if name == "refresh":
+            continue  # refresh allowlists CONFLUENCE_*: a value set only in the caller's shell still reaches it
         assert not {"CONFLUENCE_API_TOKEN", "CONFLUENCE_EMAIL", "SOME_CALLER_SECRET", "VIRTUAL_ENV"} & set(e)
+    assert not {"SOME_CALLER_SECRET", "VIRTUAL_ENV"} & set(envs["refresh"])
+    assert envs["refresh"]["CONFLUENCE_API_TOKEN"] == "sentinel-confluence-token"
     assert envs["llm"]["AWS_SESSION_TOKEN"] == "sentinel-aws"  # llm reads AWS credentials from the caller only
-    assert all("AWS_SESSION_TOKEN" not in envs[n] for n in ("retrieve", "answer", "chat-ui"))
+    assert all("AWS_SESSION_TOKEN" not in envs[n] for n in ("retrieve", "answer", "chat-ui", "refresh"))
 
 
 def test_dry_run_lists_key_names_never_values(stack):
@@ -477,7 +486,10 @@ def test_dry_run_lists_key_names_never_values(stack):
     lines = {l.split("]")[0][1:]: l for l in r.stdout.splitlines() if "env keys:" in l}
     assert "LANGSMITH_API_KEY" in lines["retrieve"] and "LANGSMITH_API_KEY" in lines["answer"]
     assert "LANGSMITH_API_KEY" not in lines["chat-ui"] and "AWS_PROFILE" in lines["llm"] and "AWS_PROFILE" not in lines["answer"]
-    assert "CONFLUENCE_API_TOKEN" not in r.stdout and "CONFLUENCE_EMAIL" not in r.stdout
+    for name in ("retrieve", "llm", "answer", "chat-ui"):
+        assert "CONFLUENCE_API_TOKEN" not in lines[name] and "CONFLUENCE_EMAIL" not in lines[name]
+    assert "CONFLUENCE_API_TOKEN" in lines["refresh"] and "CONFLUENCE_EMAIL" in lines["refresh"]
+    assert "LANGSMITH_API_KEY" not in lines["refresh"] and "AWS_PROFILE" not in lines["refresh"]
 
 
 def test_retrieve_mode_is_validated_before_it_can_shift_svc_fields(stack):
@@ -501,5 +513,19 @@ def test_new_non_secret_keys_pass_and_hf_token_does_not(stack, fakestack):
     envs = _child_envs(stack, fakestack, "ANSWER_MIN_SCORE=\n", caller)
     assert all("HF_TOKEN" not in e and e["XDG_CACHE_HOME"] == "/x" for e in envs.values())
     assert envs["retrieve"]["HF_HUB_CACHE"] == "/h" and "HF_HUB_CACHE" not in envs["llm"]
+    assert envs["refresh"]["HF_HUB_CACHE"] == "/h"  # refresh's embed child also needs the HF cache dirs
     assert envs["llm"]["AWS_CA_BUNDLE"] == "/ca" and "AWS_CA_BUNDLE" not in envs["retrieve"]
+    assert "AWS_CA_BUNDLE" not in envs["refresh"]  # refresh: no AWS_* (B1)
     assert "LANGSMITH_WORKSPACE_ID" in envs["answer"] and "LANGSMITH_WORKSPACE_ID" not in envs["chat-ui"]
+    assert "LANGSMITH_WORKSPACE_ID" not in envs["refresh"]
+
+
+def test_refresh_gets_its_own_config_and_space_id_but_no_retrieve_settings(stack, fakestack):
+    dotenv = DOTENV + "CONFLUENCE_SPACE_ID=99\nINGEST_DELTA_OVERLAP_S=600\nREFRESH_ACL_INTERVAL_S=120\n"
+    envs = _child_envs(stack, fakestack, dotenv)
+    assert envs["refresh"]["CONFLUENCE_SPACE_ID"] == "99"
+    assert envs["refresh"]["INGEST_DELTA_OVERLAP_S"] == "600"
+    assert envs["refresh"]["REFRESH_ACL_INTERVAL_S"] == "120"
+    for k in ("RETRIEVE_PRINCIPAL", "RETRIEVE_ACL_MAX_AGE_S", "ACL_PSEUDONYM_KEY"):
+        assert k not in envs["refresh"]
+    assert "CONFLUENCE_SPACE_ID" not in envs["retrieve"] and "CONFLUENCE_SPACE_ID" not in envs["chat-ui"]

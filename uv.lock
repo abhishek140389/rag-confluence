@@ -14,6 +14,7 @@ members = [
     "rag-ingest",
     "rag-llm",
     "rag-parse",
+    "rag-refresh",
 ]
 
 [[package]]
@@ -1184,6 +1185,25 @@ requires-dist = [
     { name = "langchain-core", specifier = ">=1.0" },
     { name = "rag-common", editable = "libs/rag_common" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "rag-refresh"
+version = "0.1.0"
+source = { editable = "services/refresh" }
+dependencies = [
+    { name = "rag-common" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "rag-common", editable = "libs/rag_common" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8" }]
