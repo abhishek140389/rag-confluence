@@ -7,15 +7,17 @@ import logging
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import httpx
 
 from langchain_core.document_loaders import BaseLoader
 from langchain_core.documents import Document
 from rag_common import ValidationError, check, contracts_dir, write_atomic
 from rag_common.acl import ACCOUNT_ID
 
-from .client import AttachmentDownloadError, AttachmentTooLarge, AuthFailed, ConfluenceClient, NotFound
+from .client import AttachmentDownloadError, AttachmentTooLarge, AuthFailed, ConfluenceClient, NotFound, parse_ts
 
 log = logging.getLogger("ingest")
 
@@ -127,6 +129,7 @@ class SyncResult:
     deleted: list[str] = field(default_factory=list)
     gone_404: list[str] = field(default_factory=list)
     unchanged: int = 0
+    unconfirmed: int = 0  # by-id re-checks that proved nothing (5xx, 429, 403 with a passing canary, malformed)
 
 
 @dataclass
@@ -142,6 +145,8 @@ class AttachmentSyncResult:
     skipped_size: int = 0
     skipped_unknown_page: int = 0
     deleted: list[str] = field(default_factory=list)
+    failed_ids: list[str] = field(default_factory=list)  # downloads that failed and are worth retrying next run
+    unconfirmed: int = 0  # by-id checks before a removal that proved nothing (the attachment is kept)
 
 
 class ChangedPagesLoader(BaseLoader):
@@ -181,17 +186,51 @@ class ChangedPagesLoader(BaseLoader):
                 if self.on_gone:
                     self.on_gone(pid)
                 continue
-            yield Document(
-                page_content=page["body"]["storage"]["value"],
-                metadata={
-                    "id": pid,
-                    "title": page["title"],
-                    "space_id": str(page["spaceId"]),
-                    "version": int(page["version"]["number"]),
-                    "url": self.client.page_url(page),
-                    "edited_at": page["version"].get("createdAt"),  # popped by the caller, not in raw_page
-                },
-            )
+            yield _page_document(self.client, pid, page)
+
+
+def _page_document(client: ConfluenceClient, pid: str, page: dict) -> Document:
+    return Document(
+        page_content=page["body"]["storage"]["value"],
+        metadata={
+            "id": pid,
+            "title": page["title"],
+            "space_id": str(page["spaceId"]),
+            "version": int(page["version"]["number"]),
+            "url": client.page_url(page),
+            "edited_at": page["version"].get("createdAt"),  # popped by the caller, not in raw_page
+        },
+    )
+
+
+def _page_is_fresh(state: dict[str, dict], raw_dir: Path, meta: dict) -> bool:
+    """`meta` is a listing entry (id, title, spaceId, version): a rename or move is not "unchanged"."""
+    pid = str(meta["id"])
+    have = state.get(pid, {})
+    return (
+        have.get("version") == int(meta["version"]["number"])
+        and have.get("title") == meta.get("title")
+        and have.get("space_id") == str(meta["spaceId"])
+        and (raw_dir / f"{pid}.json").exists()
+    )
+
+
+def _store_page(raw_dir: Path, state: dict[str, dict], result: SyncResult, doc: Document) -> None:
+    """Validate and write one fetched page, update state, and record it as a changed page if its version is new.
+    The one place a page body reaches data/raw, for full, delta and pages."""
+    meta = dict(doc.metadata)
+    edited_at = meta.pop("edited_at", None)
+    record = {"schema_version": 1, **meta, "body_storage": doc.page_content}
+    check(record, "raw_page.v1")
+    pid = record["id"]
+    if state.get(pid, {}).get("version") != record["version"]:
+        if edited_at:
+            result.changed_pages.append({"page_id": pid, "version": record["version"], "edited_at": edited_at})
+        else:
+            log.warning("page %s version %d has no version.createdAt", pid, record["version"])
+    write_atomic(raw_dir / f"{pid}.json", json.dumps(record, ensure_ascii=False))
+    state[pid] = {"version": record["version"], "space_id": record["space_id"], "title": record["title"]}
+    result.changed.append(pid)
 
 
 def _load_state(path: Path) -> dict[str, dict]:
@@ -207,51 +246,29 @@ def sync(
     space_id: str | None = None,
     allow_mass_delete: bool = False,
     listing: list[dict] | None = None,
+    prune: bool = True,
 ) -> SyncResult:
     """`listing` is the pre-fetched page listing (`ingest full` fetches it first so the guard can run
-    before any write). Without it, sync lists and guards itself."""
+    before any write). Without it, sync lists and guards itself. `prune=False` is for a partial listing
+    (`ingest delta`): a page that is merely absent from it says nothing, so nothing is deleted by absence."""
     raw_dir = data_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     state_path = raw_dir / "_state.json"
     state = _load_state(state_path)
     if listing is None:
         listing = list(client.list_page_versions(space_id))
-    gone = _gone_pages(state, listing, space_id)
+    gone = _gone_pages(state, listing, space_id) if prune else []
     if refused := _guard("pages", gone, len(_in_scope(state, space_id)), allow_mass_delete):
         raise refused
     result = SyncResult()
-
-    def is_fresh(meta: dict) -> bool:
-        pid = str(meta["id"])
-        have = state.get(pid, {})
-        return (
-            have.get("version") == int(meta["version"]["number"])
-            and have.get("title") == meta.get("title")
-            and have.get("space_id") == str(meta["spaceId"])
-            and (raw_dir / f"{pid}.json").exists()
-        )
 
     def on_gone(pid: str) -> None:
         _delete_confirmed(raw_dir, state, result, pid, "confirmed_404")
         result.gone_404.append(pid)
 
-    loader = ChangedPagesLoader(client, is_fresh, space_id, listing, on_gone)
+    loader = ChangedPagesLoader(client, lambda meta: _page_is_fresh(state, raw_dir, meta), space_id, listing, on_gone)
     for doc in loader.lazy_load():
-        meta = dict(doc.metadata)
-        edited_at = meta.pop("edited_at", None)
-        record = {"schema_version": 1, **meta, "body_storage": doc.page_content}
-        check(record, "raw_page.v1")
-        pid = record["id"]
-        if state.get(pid, {}).get("version") != record["version"]:
-            if edited_at:
-                result.changed_pages.append(
-                    {"page_id": pid, "version": record["version"], "edited_at": edited_at}
-                )
-            else:
-                log.warning("page %s version %d has no version.createdAt", pid, record["version"])
-        write_atomic(raw_dir / f"{pid}.json", json.dumps(record, ensure_ascii=False))
-        state[pid] = {"version": record["version"], "space_id": record["space_id"], "title": record["title"]}
-        result.changed.append(pid)
+        _store_page(raw_dir, state, result, doc)
     result.unchanged = loader.unchanged
 
     for pid in gone:
@@ -284,6 +301,7 @@ def sync_attachments(
     space_id: str | None = None,
     allow_mass_delete: bool = False,
     listing: list[dict] | None = None,
+    removals: dict[str, str] | None = None,
 ) -> AttachmentSyncResult:
     """Mirrors sync()'s invariant (decision 7): after this run, the set of <id>.json/<id>.bin
     pairs in data/raw/attachments equals the set of listed attachments that are current, on a
@@ -296,7 +314,10 @@ def sync_attachments(
     silently indexed or crashing. `listing` is the pre-fetched attachment listing; the guard runs on it
     before any write. Removals after that point (unsupported type, too large, unknown page, a 404 on
     download with a passing canary) are rule-based or per-id evidence and not counted by the guard;
-    unknown_page cascades from a confirmed page delete, which the page guard already bounds."""
+    unknown_page cascades from a confirmed page delete, which the page guard already bounds.
+    `removals` ({attachment id: tombstone reason}) is for a partial listing (`ingest delta`, `ingest pages`):
+    it replaces the set-difference deletes and the guard, so only those ids go, each on per-page evidence,
+    and the skip log is merged instead of rewritten."""
     page_space_of: dict[str, str] = known_page_ids if isinstance(known_page_ids, dict) else {}
     att_dir = data_dir / "raw" / "attachments"
     att_dir.mkdir(parents=True, exist_ok=True)
@@ -305,7 +326,7 @@ def sync_attachments(
 
     if listing is None:
         listing = list(client.list_attachments())
-    gone = _gone_attachments(state, listing, space_id)
+    gone = _gone_attachments(state, listing, space_id) if removals is None else []
     if refused := _guard("attachments", gone, len(_in_scope(state, space_id)), allow_mass_delete):
         raise refused
     deleted_path = att_dir / "_deleted.jsonl"
@@ -403,6 +424,8 @@ def sync_attachments(
                 "file_size": file_size, "reason": f"download_failed:{e.status_code}",
             })
             result.download_failed += 1
+            if e.status_code not in (404, 410):
+                result.failed_ids.append(aid)  # kept, and the delta cursor must not move past it
             if e.status_code in (403, 404, 410):
                 client.canary(space_id)
             if e.status_code in (404, 410):
@@ -437,8 +460,16 @@ def sync_attachments(
     for aid in gone:
         drop(aid, "not_current" if aid in not_current else "not_in_listing")
         result.deleted.append(aid)
+    for aid, why in (removals or {}).items():
+        drop(aid, why)
+        result.deleted.append(aid)
 
     write_atomic(state_path, json.dumps(state))
+    if removals is not None:  # a partial run must not forget earlier skips of attachments it did not list
+        listed_ids = {str(a["id"]) for a in listing}
+        skipped_path = att_dir / "_skipped.jsonl"
+        old = [json.loads(x) for x in skipped_path.read_text().splitlines() if x.strip()] if skipped_path.exists() else []
+        skipped = [s for s in old if s.get("id") not in listed_ids] + skipped
     write_atomic(att_dir / "_skipped.jsonl", "".join(json.dumps(s) + "\n" for s in skipped))
     log.info(
         "attachments listed=%d kept=%d downloaded=%d unchanged=%d rewritten=%d "
@@ -448,6 +479,183 @@ def sync_attachments(
         result.download_failed, len(result.deleted),
     )
     return result
+
+
+# --- by-id re-check (`ingest pages`, drift ids of `ingest delta`) and the delta cursor
+
+def refetch_page(
+    client: ConfluenceClient, raw_dir: Path, state: dict[str, dict], result: SyncResult,
+    pid: str, space_id: str | None, force: bool,
+) -> str:
+    """Re-check one page by id: "stored" (body written), "current" (unchanged, not rewritten; only when
+    not `force`), "deleted" or "unconfirmed" (kept). A delete needs positive evidence, and is exempt from
+    the mass-delete guard: 200 with status != current (`not_current`), 200 with another space
+    (`out_of_scope`), or 404 while the canary passes in this same run (`confirmed_404`). Everything else
+    (5xx, 429 after retries, 403 with a passing canary, a malformed body) keeps the page. A failing
+    canary raises AuthFailed: the run aborts with nothing deleted."""
+    try:
+        page = client.get_page(pid)
+    except NotFound:
+        client.canary(space_id)  # AuthFailed: abort, nothing deleted
+        had = pid in state or (raw_dir / f"{pid}.json").exists()
+        _delete_confirmed(raw_dir, state, result, pid, "confirmed_404")
+        if had:  # a stale id we never stored is not a page that went away
+            result.gone_404.append(pid)
+        return "deleted"
+    except AuthFailed as e:
+        if e.status_code == 403:
+            client.canary(space_id)  # fails: the token broke (exit 3). Passes: only this page is unreadable
+            result.unconfirmed += 1
+            return "unconfirmed"
+        raise
+    except (httpx.HTTPError, ValueError):  # ValueError: a body that is not JSON
+        result.unconfirmed += 1
+        return "unconfirmed"
+    try:
+        status, page_space = page["status"] if "status" in page else "current", str(page["spaceId"])
+        if not isinstance(status, str):
+            raise TypeError
+        reason = "not_current" if status != "current" else (
+            "out_of_scope" if space_id and page_space != space_id else None)
+        if reason:
+            _delete_confirmed(raw_dir, state, result, pid, reason)
+            return "deleted"
+        doc = _page_document(client, pid, page)
+        if not force and _page_is_fresh(state, raw_dir, {
+            "id": pid, "version": {"number": doc.metadata["version"]},
+            "title": doc.metadata["title"], "spaceId": page_space,
+        }):
+            return "current"
+        _store_page(raw_dir, state, result, doc)
+        return "stored"
+    except (KeyError, TypeError, ValueError, ValidationError):  # never log the message: it can quote the data
+        result.unconfirmed += 1
+        return "unconfirmed"
+
+
+def refetch_pages(
+    client: ConfluenceClient, data_dir: Path, space_id: str | None, pids: list[str], force: bool,
+) -> tuple[SyncResult, dict[str, str]]:
+    """`refetch_page` for each id; state is saved even if a later id aborts the run. Also returns the
+    outcome per id (stored, current, deleted or unconfirmed); the ones that still exist are the ones whose
+    attachment list is worth reading."""
+    raw_dir = data_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    state = _load_state(raw_dir / "_state.json")
+    result, outcomes = SyncResult(), {}
+    try:
+        for pid in pids:
+            outcomes[pid] = refetch_page(client, raw_dir, state, result, pid, space_id, force)
+    finally:
+        write_atomic(raw_dir / "_state.json", json.dumps(state))
+    return result, outcomes
+
+
+def sync_pages_attachments(
+    client: ConfluenceClient, data_dir: Path, space_id: str | None, pids: list[str], candidates: list[dict] = (),
+) -> AttachmentSyncResult:
+    """Attachments for a partial run. For each page in `pids` read its complete attachment list (one call
+    each): what it lists is processed by the normal rule. A stored attachment of that page it no longer
+    lists is removed as `page_listing` only after a by-id read of the attachment: 200 and current keeps it
+    (a move to another page rewrites its JSON; a move need not bump its createdAt, so the delta listing may
+    never show it), 404 with a passing canary or a status other than current removes it, anything else keeps
+    it and counts `unconfirmed`. Stored attachments whose page is not in the page state (deleted earlier,
+    perhaps by a run that aborted before it got here) are removed as `unknown_page`. `candidates` (the delta
+    attachment listing) are processed by the normal rule too. Nothing is removed for being absent from `candidates`."""
+    att_state = _load_attachment_state(data_dir / "raw" / "attachments" / "_state.json")
+    known = {pid: meta["space_id"] for pid, meta in _load_state(data_dir / "raw" / "_state.json").items()}
+    listing = {str(a["id"]): a for a in candidates}
+    maybe_gone: list[str] = []
+    for pid in pids:
+        try:
+            items = list(client.list_page_attachments(pid))
+        except NotFound:
+            client.canary(space_id)  # AuthFailed: abort. Passes: this page has no readable list, so no evidence
+            continue
+        listed = set()
+        for a in items:
+            a.setdefault("pageId", pid)
+            listing[str(a["id"])] = a
+            listed.add(str(a["id"]))
+        maybe_gone += [aid for aid, m in att_state.items() if m.get("page_id") == pid and aid not in listed]
+    removals = {aid: "unknown_page" for aid, m in att_state.items() if m.get("page_id") not in known}
+    unconfirmed = 0
+    for aid in dict.fromkeys(maybe_gone):
+        if aid in removals or (listing.get(aid) or {}).get("status") == "current":
+            continue  # already going, or listed as current by a candidate or another page (a move)
+        try:
+            item = client.get_attachment(aid)
+            if not isinstance(item, dict) or str(item.get("id")) != aid or not isinstance(item.get("status"), str):
+                raise ValueError
+            if item["status"] != "current":
+                removals[aid] = "page_listing"
+            elif isinstance(item.get("pageId"), str) and isinstance(item.get("version"), dict):
+                listing[aid] = item  # current: the normal rule keeps it, and rewrites the JSON if its page changed
+            else:
+                raise ValueError
+        except NotFound:
+            client.canary(space_id)  # AuthFailed: abort. Passes: the attachment is gone at the source
+            removals[aid] = "page_listing"
+        except AuthFailed as e:
+            if e.status_code != 403:
+                raise
+            client.canary(space_id)
+            unconfirmed += 1
+        except (httpx.HTTPError, ValueError):
+            unconfirmed += 1
+    current = {aid for aid, a in listing.items() if a.get("status") == "current"}
+    removals = {aid: why for aid, why in removals.items() if aid not in current or why == "unknown_page"}
+    result = sync_attachments(client, data_dir, known, space_id, listing=list(listing.values()), removals=removals)
+    result.unconfirmed = unconfirmed
+    return result
+
+
+def load_drift(path: Path) -> list[str]:
+    """Page ids `ingest acl` flagged. Missing or malformed file means none; ids that are not numeric are ignored."""
+    try:
+        ids = json.loads(path.read_text())["page_ids"]
+        return sorted({i for i in ids if isinstance(i, str) and re.fullmatch(r"[0-9]+", i)})
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+FUTURE_SLACK = timedelta(minutes=10)  # a stamp further ahead than this is a bad clock or a bad item, never a cursor
+
+
+def load_crawl(path: Path) -> dict:
+    """{pages_cursor, attachments_cursor, drift_sha256, drift_ok}. A cursor that is missing, unparseable or
+    in the future is None (a full listing, no deletes); the future case is logged."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    out: dict = {}
+    for k in ("pages_cursor", "attachments_cursor"):
+        when = parse_ts(data.get(k))
+        if when and when > datetime.now(timezone.utc) + FUTURE_SLACK:
+            log.warning("ingest.delta cursor_in_future key=%s", k)
+            when = None
+        out[k] = data[k] if when else None
+    sha, ok = data.get("drift_sha256"), data.get("drift_ok")
+    out["drift_sha256"] = sha if isinstance(sha, str) else None
+    out["drift_ok"] = sorted({i for i in ok if isinstance(i, str) and re.fullmatch(r"[0-9]+", i)}) if isinstance(ok, list) else []
+    return out
+
+
+def newest(items: list[dict], old: str | None, cap: datetime | None = None) -> str | None:
+    """The latest version.createdAt of `old` and the items, compared as UTC instants, returned as the
+    original string. Never moves backwards. A stamp more than 10 minutes in the future is ignored (counted
+    in a warning): one bad item must not push the cursor past real edits. Items later than `cap` are left out."""
+    stamps = [(parse_ts((i.get("version") or {}).get("createdAt")), (i.get("version") or {}).get("createdAt")) for i in items]
+    stamps = [(t, s) for t, s in stamps if t and (cap is None or t <= cap)]
+    stamps.append((parse_ts(old), old))
+    limit = datetime.now(timezone.utc) + FUTURE_SLACK
+    future = sum(1 for t, _ in stamps if t and t > limit)
+    if future:
+        log.warning("ingest.delta future_timestamps count=%d", future)
+    stamps = [(t, s) for t, s in stamps if t and t <= limit]
+    return max(stamps, key=lambda x: x[0])[1] if stamps else None
 
 
 # --- permission sync (`ingest acl`): data/acl/acl.json (acl_snapshot.v1) and data/raw/_drift.json
