@@ -39,7 +39,8 @@ RETRIEVE_URL="${RETRIEVE_URL:-http://127.0.0.1:8001}"
 LLM_URL="${LLM_URL:-http://127.0.0.1:8002}"
 ANSWER_URL="${ANSWER_URL:-http://127.0.0.1:8003}"
 CHAT_UI_URL="${CHAT_UI_URL:-http://127.0.0.1:8004}"
-export RETRIEVE_URL LLM_URL ANSWER_URL CHAT_UI_URL
+REFRESH_URL="${REFRESH_URL:-http://127.0.0.1:8005}"
+export RETRIEVE_URL LLM_URL ANSWER_URL CHAT_UI_URL REFRESH_URL
 # The reranker score is the only relevance signal the gate can use, so a threshold implies rerank mode.
 RETRIEVE_MODE="${RETRIEVE_MODE:-$([[ -n "${ANSWER_MIN_SCORE:-}" ]] && echo hybrid+rerank || echo hybrid)}"
 case "$RETRIEVE_MODE" in  # same list as MODES in retrieve/__main__.py; also keeps `|` out of the SVC fields below
@@ -55,21 +56,27 @@ port_of() {  # loopback only: refuse anything that would expose an unauthenticat
   echo "${BASH_REMATCH[1]}"
 }
 RP="$(port_of "$RETRIEVE_URL")"; LP="$(port_of "$LLM_URL")"; AP="$(port_of "$ANSWER_URL")"; CP="$(port_of "$CHAT_UI_URL")"
+FP="$(port_of "$REFRESH_URL")"
 
 # Each child starts with an environment built from scratch (env -i): base keys plus its own list, only if set.
-# Nothing else in .env or the caller's shell reaches a server. CONFLUENCE_API_TOKEN and CONFLUENCE_EMAIL are in no list on purpose: only ingest needs them.
+# Nothing else in .env or the caller's shell reaches a server. CONFLUENCE_API_TOKEN and CONFLUENCE_EMAIL are on
+# only one list on purpose: the refresh worker (services/refresh), which passes them on only to its own ingest child.
 # To give a service another key, add it to that service's list below (and to the README note).
 BASE_KEYS="PATH HOME USER LOGNAME SHELL TMPDIR LANG LC_ALL LC_CTYPE TERM UV_CACHE_DIR UV_PYTHON XDG_CACHE_HOME XDG_DATA_HOME XDG_CONFIG_HOME UV_PROJECT_ENVIRONMENT UV_PYTHON_INSTALL_DIR UV_INDEX_URL UV_EXTRA_INDEX_URL UV_NATIVE_TLS UV_OFFLINE SSL_CERT_FILE REQUESTS_CA_BUNDLE HTTPS_PROXY HTTP_PROXY NO_PROXY https_proxy http_proxy no_proxy"
 LS_KEYS="LANGSMITH_TRACING LANGSMITH_PAYLOAD LANGSMITH_API_KEY LANGSMITH_PROJECT LANGSMITH_ENDPOINT LANGSMITH_WORKSPACE_ID"
+HF_KEYS="HF_HOME HF_HUB_OFFLINE TRANSFORMERS_OFFLINE HF_HUB_CACHE SENTENCE_TRANSFORMERS_HOME TRANSFORMERS_CACHE TOKENIZERS_PARALLELISM PYTORCH_ENABLE_MPS_FALLBACK"
+# REFRESH_* config (services/refresh/src/refresh/__init__.py REFRESH_DEFAULTS): the worker's own knobs, never a secret.
+REFRESH_KEYS="REFRESH_ACL_INTERVAL_S REFRESH_DELTA_INTERVAL_S REFRESH_DELTA_OFFSET_S REFRESH_RECONCILE_AT REFRESH_SLO_P95_S"
 # name|directory|command|extra env keys
 # keep `--port N` LAST in the command: is_ours matches " serve " and a command line ending in `--port N`
 SVC=(
-  "retrieve|$ROOT/services/retrieve|uv run python -m retrieve serve --mode $RETRIEVE_MODE --port $RP|DATA_DIR DATABASE_URL RETRIEVE_PRINCIPAL RETRIEVE_ACL_MAX_AGE_S ACL_PSEUDONYM_KEY $LS_KEYS HF_HOME HF_HUB_OFFLINE TRANSFORMERS_OFFLINE HF_HUB_CACHE SENTENCE_TRANSFORMERS_HOME TRANSFORMERS_CACHE TOKENIZERS_PARALLELISM PYTORCH_ENABLE_MPS_FALLBACK RAG_CONTRACTS_DIR"
+  "retrieve|$ROOT/services/retrieve|uv run python -m retrieve serve --mode $RETRIEVE_MODE --port $RP|DATA_DIR DATABASE_URL RETRIEVE_PRINCIPAL RETRIEVE_ACL_MAX_AGE_S ACL_PSEUDONYM_KEY $LS_KEYS $HF_KEYS RAG_CONTRACTS_DIR"
   "llm|$ROOT|uv run --package rag-llm python -m llm serve --port $LP|AWS_PROFILE AWS_REGION BEDROCK_MODEL_ID BEDROCK_MODEL_ID_JUDGE LLM_ALLOW_NON_EU AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CA_BUNDLE AWS_EC2_METADATA_DISABLED AWS_ROLE_ARN AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_SESSION_NAME $LS_KEYS RAG_CONTRACTS_DIR"
   "answer|$ROOT|uv run --package rag-answer python -m answer serve --port $AP|RETRIEVE_URL LLM_URL ANSWER_MIN_SCORE ANSWER_TOP ANSWER_CONTEXT_CHARS ANSWER_MAX_TOKENS ANSWER_RETRIEVE_TIMEOUT_S ANSWER_LLM_TIMEOUT_S DATA_DIR $LS_KEYS RAG_CONTRACTS_DIR"
   "chat-ui|$ROOT|uv run --package rag-chat python -m chat serve --port $CP|ANSWER_URL CHAT_USER_REF CONFLUENCE_BASE_URL RAG_CONTRACTS_DIR"
+  "refresh|$ROOT|uv run --package rag-refresh python -m refresh serve --port $FP|CONFLUENCE_BASE_URL CONFLUENCE_EMAIL CONFLUENCE_API_TOKEN CONFLUENCE_SPACE_ID DATA_DIR DATABASE_URL INGEST_DELTA_OVERLAP_S RAG_CONTRACTS_DIR RAG_ROOT $REFRESH_KEYS $HF_KEYS"
 )
-URLS=("$RETRIEVE_URL" "$LLM_URL" "$ANSWER_URL" "$CHAT_UI_URL")
+URLS=("$RETRIEVE_URL" "$LLM_URL" "$ANSWER_URL" "$CHAT_UI_URL" "$REFRESH_URL")
 
 set_keys() {  # sets ENVARGS to KEY=VALUE for each listed key that is set (bash 3.2: no associative arrays)
   local k; ENVARGS=()
