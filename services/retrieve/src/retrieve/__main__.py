@@ -9,7 +9,12 @@ Modes exist so each part can be measured on and off (see plan.md Results):
 
 Why not the library's own hybrid search: it keeps the first question in a shared config object and
 reuses it for every later question, and it ANDs all words of the question, which finds nothing for
-natural-language questions. Here the keyword side ORs the words and is stateless."""
+natural-language questions. Here the keyword side ORs the words and is stateless.
+
+Access control (see README "Access control"): every request loads the ACL snapshot (data/acl/acl.json), turns
+it into the set of page ids the principal may read, and passes that set to both branches so restricted chunks
+are never ranked. After ranking, a second check drops any hit whose page is no longer allowed or whose indexed
+version differs from the snapshot's. A missing, stale or invalid snapshot fails closed (AclUnavailable)."""
 import argparse
 import json
 import logging
@@ -17,12 +22,16 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 from langchain_core.documents import Document
 from rag_common import ValidationError, check, load_jsonl, write_atomic
-from rag_common.http import Route, serve
+from rag_common.acl import (MAX_FUTURE_S, AclUnavailable, Principal, Snapshot, allowed_pages, load_snapshot,
+                            page_version, parse_principal, principal_ref)
+from rag_common.http import Route, UpstreamError, serve
 from rag_common.tracing import flush, safe_kv, traced, with_text
 from rag_store import (CONTENT_COLUMN, DEFAULT_DSN, ID_COLUMN, METADATA_JSON_COLUMN, TABLE,
                        TSV_COLUMN)
@@ -38,11 +47,68 @@ SERVE_TOP = 5  # /search default when the request has no `top`
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "  # bge's recommended query instruction
 
 
+DEFAULT_ACL_MAX_AGE_S = 3600.0
+
+
+class AclView(NamedTuple):
+    snapshot: Snapshot
+    allowed: frozenset[str]  # page ids the principal may read
+    age_s: float
+
+
+@dataclass
+class AclGuard:
+    """Loads the snapshot for one principal. The parsed snapshot and allowed set are cached by the file's
+    (mtime, inode, size), which is only the reload key: freshness is judged from the snapshot's own synced_at
+    on every call, so an unchanged old file still goes stale. Failures are never cached and always raise
+    AclUnavailable (logged with a reason), so callers cannot fall back to unfiltered results."""
+    path: Path
+    max_age_s: float
+    principal: Principal
+    ref: str  # principal_ref(): safe to log
+    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
+    _key: tuple | None = field(default=None, init=False, repr=False)
+    _view: AclView | None = field(default=None, init=False, repr=False)
+
+    def _fail(self, reason: str, age_s: float | None = None) -> AclUnavailable:
+        self._key = self._view = None
+        log.warning("retrieve.acl_unavailable reason=%s age_s=%s", reason, "na" if age_s is None else f"{age_s:.0f}")
+        return AclUnavailable(reason)
+
+    def current(self) -> AclView:
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            raise self._fail("missing") from None
+        except OSError:
+            raise self._fail("invalid") from None
+        key = (st.st_mtime_ns, st.st_ino, st.st_size)
+        now = self.clock()
+        if key != self._key or self._view is None:
+            try:
+                snap = load_snapshot(self.path, self.max_age_s, now)
+            except AclUnavailable as e:
+                raise self._fail(e.reason) from None
+            allowed = allowed_pages(self.principal, snap)
+            self._key, self._view = key, AclView(snap, allowed, 0.0)
+            log.info("retrieve.acl principal_ref=%s allowed_pages=%d", self.ref, len(allowed))
+        snap = self._view.snapshot
+        age = (now - snap.synced_at).total_seconds()
+        if age > self.max_age_s:
+            raise self._fail("stale", age)
+        if age < -MAX_FUTURE_S:
+            raise self._fail("future", age)
+        return AclView(snap, self._view.allowed, age)
+
+
 @dataclass
 class Backends:
-    """Each search returns Documents best first; metadata has chunk_id and page_id."""
-    vector: Callable[[str, int], list[Document]]
-    keyword: Callable[[str, int], list[Document]]
+    """Each search returns Documents best first; metadata has chunk_id, page_id and version. Both searches
+    take the allowed page ids and must return only chunks of those pages (never called with an empty set).
+    `acl` is required: there is no way to build an unfiltered Backends."""
+    vector: Callable[[str, int, frozenset[str]], list[Document]]
+    keyword: Callable[[str, int, frozenset[str]], list[Document]]
+    acl: AclGuard
     rerank: Callable[[str, list[Document]], list[float]] | None = None
 
 
@@ -89,7 +155,8 @@ def _search_outputs(outputs: list[tuple[Document, float]] | None) -> dict:
 
 
 def _vector_or_keyword_inputs(inputs: dict) -> dict:
-    return {**safe_kv(k=inputs["k"]), **with_text("questions", question=inputs["question"])}
+    n = {"allowed_pages": len(inputs["allowed"])} if "allowed" in inputs else {}  # a count, not the ids
+    return {**safe_kv(k=inputs["k"], **n), **with_text("questions", question=inputs["question"])}
 
 
 def _vector_or_keyword_outputs(outputs: list[Document] | None) -> dict:
@@ -110,18 +177,25 @@ def _rerank_outputs(outputs: list[float] | None) -> dict:
 
 
 @traced(name="retrieve.search", run_type="chain", process_inputs=_search_inputs, process_outputs=_search_outputs)
-def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP):
-    """-> [(Document, score)] best first, at most `top`."""
+def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP,
+           request_id: str = "-"):
+    """-> [(Document, score)] best first, at most `top`, all readable by the principal (see AclGuard).
+    Raises AclUnavailable when the snapshot cannot be trusted."""
     if mode not in MODES:
         raise ValueError(f"unknown mode {mode!r}, expected one of {MODES}")
     if fetch < 1 or top < 1:
         raise ValueError(f"fetch and top must be at least 1 (got fetch={fetch}, top={top})")
     if mode == "hybrid+rerank" and backends.rerank is None:
         raise ValueError("hybrid+rerank needs a reranker")
+    acl = backends.acl
+    view = acl.current()
+    if not view.allowed:  # nothing readable: run no query at all
+        _log_check(acl, request_id, view, 0, 0)
+        return []
     docs: dict[str, Document] = {}
 
-    def branch(find: Callable[[str, int], list[Document]]) -> list[str]:
-        found = find(question, fetch)
+    def branch(find: Callable[[str, int, frozenset[str]], list[Document]]) -> list[str]:
+        found = find(question, fetch, view.allowed)
         for d in found:
             docs.setdefault(d.metadata["chunk_id"], d)
         return [d.metadata["chunk_id"] for d in found]
@@ -132,19 +206,40 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
     if mode != "vector":
         rankings.append(branch(backends.keyword))
     ranked = rrf(rankings)
-    if mode == "hybrid+rerank":
+    if mode == "hybrid+rerank" and ranked:
         ranked = ranked[:fetch]
         scores = backends.rerank(question, [docs[i] for i, _ in ranked])
         if len(scores) != len(ranked):
             raise ValueError(f"reranker returned {len(scores)} scores for {len(ranked)} candidates")
         ranked = sorted(zip((i for i, _ in ranked), scores), key=lambda kv: -kv[1])  # stable: ties keep fused order
-    return [(docs[i], float(s)) for i, s in ranked[:top]]
+    # Post-rank check, before the [:top] cut so the cut cannot re-admit a dropped hit. The snapshot is
+    # reloaded if it changed since the request began, and a hit whose page is no longer readable or whose
+    # indexed version differs from the snapshot's is dropped (a missing version counts as different).
+    view = acl.current()
+    kept, dropped_acl, dropped_stale = [], 0, 0
+    for i, s in ranked:
+        d = docs[i]
+        pid = str(d.metadata["page_id"])
+        if pid not in view.allowed:
+            dropped_acl += 1
+        elif d.metadata.get("version") != page_version(view.snapshot, pid):
+            dropped_stale += 1
+        else:
+            kept.append((d, float(s)))
+    _log_check(acl, request_id, view, dropped_acl, dropped_stale)
+    return kept[:top]
 
 
-def retrieve(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP) -> list[dict]:
+def _log_check(acl: AclGuard, request_id: str, view: AclView, dropped_acl: int, dropped_stale: int) -> None:
+    log.info("retrieve.check request_id=%s principal_ref=%s snapshot_age_s=%.0f dropped_acl=%d dropped_stale=%d",
+             request_id, acl.ref, view.age_s, dropped_acl, dropped_stale)
+
+
+def retrieve(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP,
+             request_id: str = "-") -> list[dict]:
     """search(), shaped as retrieval_result.v1 `ranked` items."""
     return [{"page_id": d.metadata["page_id"], "chunk_id": d.metadata["chunk_id"], "score": s}
-            for d, s in search(question, backends, mode, fetch=fetch, top=top)]
+            for d, s in search(question, backends, mode, fetch=fetch, top=top, request_id=request_id)]
 
 
 def _clean(v) -> str:
@@ -171,11 +266,12 @@ def hit_from(doc: Document, score: float) -> dict | None:
             "url": url, "heading_path": heading or [title], "text": text}
 
 
-def search_hits(question: str, backends: Backends, mode: str, top: int, *, fetch: int = FETCH) -> list[dict]:
+def search_hits(question: str, backends: Backends, mode: str, top: int, *, fetch: int = FETCH,
+                request_id: str = "-") -> list[dict]:
     """search(), shaped as search_response hits. The only ranking path is search(); hits that cannot be
     shown (see hit_from) are skipped and logged by chunk id, never sent with a blank field."""
     hits = []
-    for d, s in search(question, backends, mode, fetch=fetch, top=top):
+    for d, s in search(question, backends, mode, fetch=fetch, top=top, request_id=request_id):
         h = hit_from(d, s)
         if h is None:
             log.warning("retrieve.skip_hit chunk_id=%s reason=missing_title_url_or_text", d.metadata["chunk_id"])
@@ -202,7 +298,11 @@ def _serve_outputs(outputs: dict | None) -> dict:
 
 @traced(name="retrieve.serve", run_type="chain", process_inputs=_serve_inputs, process_outputs=_serve_outputs)
 def handle_search(req: dict, backends: Backends, mode: str, fetch: int = FETCH) -> dict:
-    hits = search_hits(req["question"], backends, mode, req.get("top", SERVE_TOP), fetch=fetch)
+    try:
+        hits = search_hits(req["question"], backends, mode, req.get("top", SERVE_TOP), fetch=fetch,
+                           request_id=req["request_id"])
+    except AclUnavailable as e:  # already logged with its reason; the reason is safe to show
+        raise UpstreamError(503, "upstream_unavailable", f"access snapshot unavailable ({e.reason})") from None
     return {"schema_version": 1, "request_id": req["request_id"], "mode": mode, "hits": hits}
 
 
@@ -217,7 +317,7 @@ def run(data_dir: Path, backends: Backends, mode: str, *, fetch: int = FETCH, to
     lines = []
     for q in golden:
         record = {"schema_version": 1, "question_id": q["id"],
-                  "ranked": retrieve(q["question"], backends, mode, fetch=fetch, top=top)}
+                  "ranked": retrieve(q["question"], backends, mode, fetch=fetch, top=top, request_id=q["id"])}
         try:
             check(record, "retrieval_result.v1")
         except ValidationError as e:
@@ -228,8 +328,8 @@ def run(data_dir: Path, backends: Backends, mode: str, *, fetch: int = FETCH, to
 
 
 KEYWORD_SQL = (
-    f'SELECT "{ID_COLUMN}", "{CONTENT_COLUMN}", page_id, url, title, "{METADATA_JSON_COLUMN}" FROM "{TABLE}" '
-    f'WHERE "{TSV_COLUMN}" @@ to_tsquery(\'english\', :q) '
+    f'SELECT "{ID_COLUMN}", "{CONTENT_COLUMN}", page_id, url, title, "{METADATA_JSON_COLUMN}", version FROM "{TABLE}" '
+    f'WHERE "{TSV_COLUMN}" @@ to_tsquery(\'english\', :q) AND page_id = ANY(:allowed) '
     f'ORDER BY ts_rank_cd("{TSV_COLUMN}", to_tsquery(\'english\', :q), 1) DESC LIMIT :k'
 )
 
@@ -238,10 +338,11 @@ def keyword_row_to_doc(r) -> Document:
     """Row of KEYWORD_SQL -> Document. url and title live in their own columns (not the JSON metadata), so
     they must be selected, or keyword hits cannot be cited (the vector store returns them already)."""
     meta = json.loads(r[5]) if isinstance(r[5], str) else (r[5] or {})
-    return Document(page_content=r[1], metadata={**meta, "chunk_id": r[0], "page_id": r[2], "url": r[3], "title": r[4]})
+    return Document(page_content=r[1], metadata={**meta, "chunk_id": r[0], "page_id": r[2], "url": r[3], "title": r[4],
+                                                      "version": r[6]})
 
 
-def build_backends(dsn: str, mode: str, *, prefix: bool = False) -> Backends:
+def build_backends(dsn: str, mode: str, *, acl: AclGuard, prefix: bool = False) -> Backends:
     """Real wiring. Loads only what the mode needs: the reranker is a ~1 GB model."""
     from rag_store import make_embeddings, open_store
     from sqlalchemy import create_engine, text
@@ -255,17 +356,20 @@ def build_backends(dsn: str, mode: str, *, prefix: bool = False) -> Backends:
 
     @traced(name="retrieve.vector", run_type="retriever",
             process_inputs=_vector_or_keyword_inputs, process_outputs=_vector_or_keyword_outputs)
-    def vector(question: str, k: int) -> list[Document]:
-        return store.similarity_search((QUERY_PREFIX if prefix else "") + question, k=k)
+    def vector(question: str, k: int, allowed: frozenset[str]) -> list[Document]:
+        if not allowed:
+            return []
+        return store.similarity_search((QUERY_PREFIX if prefix else "") + question, k=k,
+                                       filter={"page_id": {"$in": sorted(allowed)}})
 
     @traced(name="retrieve.keyword", run_type="retriever",
             process_inputs=_vector_or_keyword_inputs, process_outputs=_vector_or_keyword_outputs)
-    def keyword(question: str, k: int) -> list[Document]:
+    def keyword(question: str, k: int, allowed: frozenset[str]) -> list[Document]:
         tsquery = keyword_query(question)
-        if not tsquery:
+        if not tsquery or not allowed:
             return []
         with engine.connect() as conn:
-            rows = conn.execute(sql, {"q": tsquery, "k": k}).all()
+            rows = conn.execute(sql, {"q": tsquery, "k": k, "allowed": sorted(allowed)}).all()
         return [keyword_row_to_doc(r) for r in rows]
 
     rerank = None
@@ -279,7 +383,21 @@ def build_backends(dsn: str, mode: str, *, prefix: bool = False) -> Backends:
         def rerank(question: str, docs: list[Document]) -> list[float]:
             return [float(s) for s in model.predict([(question, d.page_content) for d in docs])]
 
-    return Backends(vector, keyword, rerank)
+    return Backends(vector, keyword, acl, rerank)
+
+
+def make_acl(data_dir: Path, principal_arg: str | None) -> AclGuard:
+    """Principal: --principal, else RETRIEVE_PRINCIPAL, else `open`. A non-open principal needs ACL_PSEUDONYM_KEY
+    (principal_ref refuses an empty one). ValueError on any bad value, which main reports as exit 2."""
+    principal = parse_principal(principal_arg or os.environ.get("RETRIEVE_PRINCIPAL") or "open")
+    try:
+        max_age = float(os.environ.get("RETRIEVE_ACL_MAX_AGE_S") or DEFAULT_ACL_MAX_AGE_S)
+    except ValueError:
+        raise ValueError("RETRIEVE_ACL_MAX_AGE_S must be a number of seconds") from None
+    if not max_age > 0 or max_age == float("inf"):
+        raise ValueError("RETRIEVE_ACL_MAX_AGE_S must be a finite number > 0")
+    return AclGuard(data_dir / "acl" / "acl.json", max_age, principal,
+                    principal_ref(principal, os.environ.get("ACL_PSEUDONYM_KEY", "")))
 
 
 def main(argv: list[str] | None = None, make_backends: Callable[..., Backends] = build_backends,
@@ -295,11 +413,13 @@ def main(argv: list[str] | None = None, make_backends: Callable[..., Backends] =
     ap.add_argument("--top", type=int, default=TOP)
     ap.add_argument("--prefix", action="store_true", help="prepend the bge query instruction to vector queries")
     ap.add_argument("--port", type=int, default=8001, help="serve only")
+    ap.add_argument("--principal", help="'open' or 'account:<accountId>'; overrides RETRIEVE_PRINCIPAL (default open)")
     a = ap.parse_args(argv)
     if a.command == "ask" and not a.question:
         ap.error("ask needs a question")
     try:
-        backends = make_backends(os.environ.get("DATABASE_URL", DEFAULT_DSN), a.mode, prefix=a.prefix)
+        acl = make_acl(a.data_dir, a.principal)  # a bad principal, key or max age is a startup error, before any model load
+        backends = make_backends(os.environ.get("DATABASE_URL", DEFAULT_DSN), a.mode, prefix=a.prefix, acl=acl)
         if a.command == "ask":
             for i, h in enumerate(search_hits(a.question, backends, a.mode, min(a.top, 5), fetch=a.fetch), 1):
                 snippet = " ".join(h["text"].split())[:110]
@@ -307,7 +427,7 @@ def main(argv: list[str] | None = None, make_backends: Callable[..., Backends] =
                       f"   {h['title']}  {h['url']}\n   {snippet}")
         elif a.command == "serve":
             logging.basicConfig(level=logging.INFO)
-            print(f"retrieve serve mode={a.mode} on 127.0.0.1:{a.port}", file=sys.stderr)
+            print(f"retrieve serve mode={a.mode} principal_ref={acl.ref} on 127.0.0.1:{a.port}", file=sys.stderr)
             serve_fn(routes(backends, a.mode, a.fetch), port=a.port, threaded=False, service="retrieve")
         else:
             n = run(a.data_dir, backends, a.mode, fetch=a.fetch, top=a.top)
