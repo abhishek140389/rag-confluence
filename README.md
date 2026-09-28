@@ -265,11 +265,12 @@ Once the index is built, start the online stack:
 bash scripts/local_stack.sh start
 ```
 
-This starts pgvector (via docker compose) and four services on 127.0.0.1:
-- 8001: retrieve (search)
+This starts pgvector (via docker compose) and five services on 127.0.0.1:
+- 8001: retrieve (search, ACL-filtered)
 - 8002: llm (Bedrock wrapper)
 - 8003: answer (orchestrates retrieve + llm)
 - 8004: chat (web UI and CLI)
+- 8005: refresh (scheduler for ingest/parse/extract/chunk/embed, serves index status)
 
 First start loads the embedding model and (if ANSWER_MIN_SCORE is set) the reranker, which can take up to a few minutes.
 
@@ -304,7 +305,7 @@ Reason: no page matched the question well enough | the pages found do not contai
 - Title is always the page title (not the section heading)
 - URL is always the page URL (not a link to the specific section)
 
-Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach none of them (only ingest reads them). To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
+Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach only the refresh worker, which passes them to its ingest child. To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
 
 ### Stop the stack
 ```bash
@@ -473,13 +474,14 @@ rag-confluence/
     extract/              Attachments -> markdown sections (PDF, OCR, Office)
     chunk/                Sections -> overlapping chunks
     embed/                Chunks -> pgvector vectors (own venv)
-    retrieve/             Search: vector + keyword, RRF, optional rerank (own venv)
+    retrieve/             Search: vector + keyword, RRF, optional rerank (own venv); ACL filtering
     llm/                  AWS Bedrock wrapper (errors, EU guard)
     answer/               Question -> grounded answer with citations
     chat/                 CLI and web UI for answer
+    refresh/              Scheduler: keeps index fresh via ingest/parse/extract/chunk/embed; serves index status
     evals/                Retrieval and answer metrics (deterministic)
   scripts/
-    local_stack.sh        Start/stop all four online services
+    local_stack.sh        Start/stop all five online services
   pyproject.toml          Root workspace (Python 3.12, uv)
   .env.example            Template for .env (all variables documented)
   README.md               This file
@@ -517,27 +519,62 @@ Examples:
 | Chunks not found in embed | DATA_DIR is relative | Use an absolute path in `.env`, or set inline: `DATA_DIR=/absolute/path uv run python -m embed` |
 | Bedrock model "not available for this account" | Free plan or gated model | Larger models can be gated on AWS Free tier accounts; test each model in the Bedrock Playground first; a smaller model (e.g., Haiku 4.5) may work |
 
+## Deployment shape
+
+Everything above runs locally: `scripts/local_stack.sh` starts five processes on loopback ports, and Postgres runs in `infra/docker-compose.yml`. This section reasons about the shape and cost of running the same system on AWS. `infra/aws/*.tf` has the real Terraform and `infra/aws/README.md` has the apply steps -- written, `terraform validate` passing, but not applied (no resources created, no state file; see that README before running it). Scope: today's single-tenant system (one Confluence space, one owner). The org-wide, multi-user version is a separate, later phase (see `plan.md`).
+
+**Service to infrastructure:**
+
+| Service | Shape | Why |
+|---|---|---|
+| `retrieve`, `llm`, `answer` | ECS Fargate service, auto-scaled | Stateless HTTP, short requests, the standard fit for this shape of workload |
+| `chat` | ECS Fargate, or Lambda + API Gateway | Short request/response; a good Lambda candidate if traffic stays low, since there's no model to keep warm |
+| `refresh` (owns `embed`) | ECS Fargate service, `desired_count` pinned at 1, never auto-scaled, EFS-backed `DATA_DIR` | `refresh` already drives `embed` as a subprocess stage on its own internal schedule (`services/refresh/src/refresh/orchestrator.py`'s `CHILD_KEYS`), same as it does locally -- a separate EventBridge-scheduled `embed` task would race it, so there isn't one. Holds a local file lock (`fcntl.flock`) that only works with exactly one instance; the upgrade path if this ever needs to scale is swapping that lock for the Postgres advisory lock `libs/rag_store` already has (`try_advisory_lock`, built for U6/U7), done *before* raising `desired_count`, not after. EFS persists `data/raw`, `data/parsed`, `data/chunks`, `data/acl/acl.json` across restarts -- Fargate's own ephemeral storage doesn't survive a redeploy, which would otherwise force a full re-ingest every time. Loads a ~130MB sentence-transformers model for the embed stage; skips the load entirely when nothing changed (U6) |
+| Postgres + pgvector | RDS for PostgreSQL, `pgvector` extension | See `decisions.md` for why pgvector over a dedicated vector database, and the RDS-specific notes below |
+
+**pgvector on RDS, two things U7 already settled:**
+- RDS ships `pgvector` as a built-in extension (`CREATE EXTENSION vector`); pick an RDS Postgres engine version whose bundled pgvector is >= 0.8, since `hnsw.iterative_scan` (U7) needs it.
+- The app's database role won't own the database on RDS (the RDS master user does). U7 already tested this exact constraint locally: `ALTER DATABASE ... SET` needs ownership and fails; the per-connection `SET hnsw.iterative_scan = relaxed_order` that `libs/rag_store`'s `open_store()` actually uses does not need it and works unchanged. No RDS-specific code path needed.
+
+**Secrets and credentials:**
+- `CONFLUENCE_API_TOKEN` and the database URL go into AWS Secrets Manager, injected as ECS task secrets. Only the `refresh` task gets the Confluence secret, the same allowlist principle `scripts/local_stack.sh`'s per-service env list already enforces locally, just moved to the network/IAM layer.
+- Bedrock access needs no secret at all: boto3's default credential chain (already how `services/llm` authenticates locally, see `decisions.md` C2) picks up the `llm` task's IAM role automatically, so the code path is identical to a local `AWS_PROFILE`.
+- RDS sits in a private subnet; its security group allows inbound only from the ECS tasks' security group, mirroring the "loopback only" rule `scripts/local_stack.sh`'s `port_of()` enforces locally.
+
+**Rough monthly cost at today's corpus size** (one Confluence space, dozens of pages, ~150 chunks; EU region, on-demand pricing, no reserved capacity: a ballpark for reasoning about the shape, not a quote). Rightsized for a learning project, not an enterprise deployment: every task uses the smallest viable Fargate cpu/memory combination, no auto-scaling (fixed `desired_count=1` everywhere), RDS on `db.t4g.micro`:
+
+| Item | Estimate |
+|---|---|
+| RDS `db.t4g.micro` (2 vCPU burstable / 1 GB), 20GB gp3 storage | ~$13-15/mo |
+| ECS Fargate: `retrieve` + `llm` + `answer` + `chat` (256 cpu / 512 MB each) + `refresh` (512 cpu / 1024 MB, owns `embed`), all running continuously, no auto-scaling | ~$50-55/mo total |
+| NAT gateway (single, for outbound to Confluence/Bedrock) | ~$35-37/mo -- **the single largest fixed cost, and now bigger than RDS** |
+| EFS (refresh's `DATA_DIR`), Secrets Manager (2 secrets), ECR, CloudWatch Logs | ~$2-4/mo combined |
+| Bedrock (Haiku 4.5) usage | Pay-per-token, scales with question volume, not fixed |
+| **Total, excluding Bedrock usage** | **roughly $100-115/mo** |
+
+Rightsizing (RDS `micro` instead of `small`, no auto-scaling, minimum Fargate cpu/memory) saves roughly $25-30/mo versus the original sketch, mostly off RDS. It does **not** move the total by much, because the NAT gateway and 24/7 Fargate uptime are fixed costs that don't shrink with task size -- smaller tasks cost less per task, but there are still 5 of them running all day regardless of traffic. If cost needs to come down further, the actual lever is fewer always-on things, not smaller ones: collapsing to a single EC2 instance running the same containers via docker-compose (no ECS, no NAT, no RDS -- Postgres in a container on the same box) would land around $15-20/mo total, at the cost of the ECS/Fargate/Service-Connect story for an interview. Not built here; flagged as the next thing to reach for if this stays a personal project rather than something anyone else depends on.
+
 ## Known limits and roadmap
 
 **Current limits:**
 - Single-turn only: each question is independent, no conversation history
-- Loopback only (127.0.0.1): no web-facing interface or user authentication
+- Loopback only (127.0.0.1): no web-facing interface or user authentication (ACL filtering runs server-side, requiring a secrets manager or similar on deployment)
 - English and Finnish OCR only (tested on English pages, OCR on English + Finnish)
 - Citation shows page, not the specific section (section heading is in the chunk but not returned to the UI)
 - Reranker provisionally configured: 0.10 threshold fitted to 40 questions on 8 GB machine under memory pressure; needs recalibration on larger corpora
 - Refusal threshold tuned on hand-written eval set (40 questions); not validated on diverse domains
 - Golden eval sets are small (30-50 questions): expand them for your use case
-- No page-level permissions tracking: shared spaces have no access control in this version
+- Page-level permissions via Confluence access control rules: retrieve enforces them on every request (open principal sees pages readable by all; named principal sees pages readable by that account); requires periodic `refresh acl` or the scheduled refresh worker
 
 **Future work:**
 - Multi-turn conversation (history, context carryover)
 - Web-facing deployment (behind a reverse proxy with auth)
+- Multi-user login: named principals select their own principal_ref at runtime (today: single principal per index, set in `.env`)
 - Graded relevance evals (nDCG, chunk-level correctness)
 - LLM judge for answer faithfulness
 - Heading-level citations (v2 contract for answer_response)
 - Truncated flag propagation (chunk.v1 to answer)
 - Reranker tuning for production scales
-- Page permissions and multi-user support
 
 ## License
 

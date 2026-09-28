@@ -7,3 +7,4 @@ data/
 *.md
 !/README.md
 !/services/*/README.md
+!/infra/aws/README.md

@@ -1,0 +1,21 @@
+# Copy to terraform.tfvars and fill in. terraform.tfvars is gitignored (see infra/aws/.gitignore) --
+# never commit real values. confluence_api_token is marked sensitive but still don't put a real
+# token in a tfvars file on disk long-term: prefer `TF_VAR_confluence_api_token=... terraform apply`
+# or `terraform apply -var confluence_api_token=$(read -s ...)`.
+
+region               = "eu-north-1"
+confluence_base_url  = "https://your-site.atlassian.net"
+confluence_email     = "you@example.com"
+confluence_space_id  = "123456"
+# confluence_api_token: pass via TF_VAR_confluence_api_token, not here
+
+bedrock_model_id       = "eu.anthropic.claude-haiku-4-5-v1:0" # confirm the exact id in the Bedrock console before applying
+bedrock_model_id_judge = ""
+
+retrieve_principal = "account:REPLACE_WITH_OWNER_ACCOUNT_ID"
+
+image_tag = "latest"
+
+extra_env = {
+  # answer = { ANSWER_TOP = "8", ANSWER_MIN_SCORE = "" }
+}
