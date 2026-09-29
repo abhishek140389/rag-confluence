@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -9,8 +10,9 @@ def g(qid, expected, question="what is the thing here"):
     return {"id": qid, "question": question, "expected_page_ids": expected}
 
 
-def r(qid, pages):
-    return {"schema_version": 1, "question_id": qid,
+def r(qid, pages, principal_ref="open", snapshot_synced_at="2024-01-01T00:00:00Z"):
+    return {"schema_version": 2, "question_id": qid, "principal_ref": principal_ref,
+            "snapshot_synced_at": snapshot_synced_at,
             "ranked": [{"page_id": p, "chunk_id": f"{p}:0:{i}"} for i, p in enumerate(pages)]}
 
 
@@ -93,6 +95,15 @@ def test_check_command_exit_codes_and_messages(tmp_path, capsys):
     assert "777" in capsys.readouterr().out
 
 
+def test_check_does_not_touch_scores_report_even_when_check_itself_fails(tmp_path):
+    """check owns no report file: it must never delete score's report.json, including on its own
+    exit-2 path (e.g. a missing golden.jsonl)."""
+    (tmp_path / "evals").mkdir()
+    (tmp_path / "evals" / "report.json").write_text(json.dumps({"passed": True}))
+    assert main(["check", "--data-dir", str(tmp_path)]) == 2  # golden.jsonl missing
+    assert json.loads((tmp_path / "evals" / "report.json").read_text()) == {"passed": True}
+
+
 def test_score_passes_at_or_above_the_threshold_and_fails_below(tmp_path):
     setup(tmp_path, [g("q1", ["1"]), g("q2", ["2"]), g("q3", ["1"])],
           [r("q1", ["1"]), r("q2", ["9"]), r("q3", ["1"])])  # recall@5 = 2/3
@@ -121,6 +132,13 @@ def test_missing_input_file_is_a_clear_error_with_exit_code_2(tmp_path, capsys):
 def test_score_exactly_at_the_threshold_passes(tmp_path):
     setup(tmp_path, [g("q1", ["1"]), g("q2", ["2"])], [r("q1", ["1"]), r("q2", ["9"])])  # recall@5 = 0.5
     assert main(["score", "--data-dir", str(tmp_path), "--min-recall", "0.5"]) == 0
+
+
+def test_score_deletes_a_stale_report_on_a_later_failed_run(tmp_path):
+    (tmp_path / "evals").mkdir()
+    (tmp_path / "evals" / "report.json").write_text(json.dumps({"passed": True}))
+    assert main(["score", "--data-dir", str(tmp_path)]) == 2  # golden.jsonl missing
+    assert not (tmp_path / "evals" / "report.json").exists()
 
 
 def test_an_empty_golden_set_is_an_error_not_a_pass(tmp_path, capsys):
@@ -341,6 +359,13 @@ def test_answer_score_cli_bad_input_is_exit_2_and_writes_no_report(tmp_path, cap
     assert not (tmp_path / "evals").exists()
 
 
+def test_answer_score_deletes_a_stale_report_on_a_later_failed_run(tmp_path):
+    (tmp_path / "evals").mkdir()
+    (tmp_path / "evals" / "answer_report.json").write_text(json.dumps({"passed": True}))
+    assert main(["answer-score", "--data-dir", str(tmp_path)]) == 2  # answer_golden.jsonl missing
+    assert not (tmp_path / "evals" / "answer_report.json").exists()
+
+
 def test_answer_summary_has_numbers_and_ids_but_no_question_or_answer_text():
     got = _answer_outputs(answer_score(WORKED_GOLDEN, WORKED_RESULTS))
     assert got["miss_ids"] == ["a2", "a3", "u2"] and got["citation_hit"] == 0.6667
@@ -365,3 +390,212 @@ def test_answer_golden_example_file_passes_the_contract():
     rows = load_jsonl(Path(__file__).parents[1] / "answer_golden.example.jsonl", "answer_golden.v1")
     assert [r_["answerable"] for r_ in rows] == [True, False]
     _check(rows[0], "answer_golden.v1")
+
+
+# --- access-check (leak eval): all ids invented, no fixture files
+
+from rag_common import write_atomic  # noqa: E402
+from rag_common.acl import OPEN, Snapshot, parse_principal  # noqa: E402
+from rag_common.acl import principal_ref as _principal_ref  # noqa: E402
+from evals.__main__ import _access_outputs, access_check  # noqa: E402
+
+ACCESS_KEY = "test-pseudonym-key-0123456789abcdef0123"
+
+
+def access_snapshot(synced_at=None):
+    return {
+        "schema_version": 1,
+        "synced_at": (synced_at or datetime.now(timezone.utc)).isoformat().replace("+00:00", "Z"),
+        "scope": {"space_ids": ["9"]},
+        "spaces": {"9": {"type": "collaboration", "readers": [{"type": "access-class", "id": "ALL_LICENSED_USERS"}]}},
+        "groups": {"grp-b": {"members": ["user-b"]}},
+        "pages": {
+            "2001": {"space_id": "9", "version": 1, "restrictions_hash": "h", "read_levels": []},
+            "2002": {"space_id": "9", "version": 1, "restrictions_hash": "h",
+                     "read_levels": [[{"type": "user", "id": "user-a"}]]},
+            "2003": {"space_id": "9", "version": 1, "restrictions_hash": "h",
+                     "read_levels": [[{"type": "group", "id": "grp-b"}]]},
+        },
+    }  # 2999 is deliberately absent: denied to everyone
+
+
+def put_snapshot(tmp_path, data=None):
+    path = tmp_path / "acl" / "acl.json"
+    write_atomic(path, json.dumps(access_snapshot() if data is None else data))
+    return path
+
+
+def access_setup(tmp_path, qid_pages, principal="open", snapshot=None, key=ACCESS_KEY, monkeypatch=None):
+    """qid_pages: iterable of (question_id, [page_ids]) pairs (question ids may repeat, to test the
+    duplicate check). Writes a v2 results file stamped with `principal`'s ref and the snapshot's own
+    synced_at, i.e. as if retrieve itself had just produced it for that principal against that snapshot."""
+    snap_data = access_snapshot() if snapshot is None else snapshot
+    put_snapshot(tmp_path, snap_data)
+    ref = _principal_ref(parse_principal(principal), key)
+    results = [r(qid, pages, principal_ref=ref, snapshot_synced_at=snap_data["synced_at"]) for qid, pages in qid_pages]
+    write_jsonl(tmp_path / "retrieval" / "results.jsonl", results)
+    if monkeypatch is not None:
+        monkeypatch.setenv("ACL_PSEUDONYM_KEY", key)
+    return snap_data
+
+
+def test_access_check_passes_for_the_matching_principal_and_flags_a_real_leak(tmp_path, monkeypatch, capsys):
+    argv = ["access-check", "--data-dir", str(tmp_path)]
+
+    # retrieve ran as user-b: 2003 (grp-b only) and 2001 (open) are both correctly allowed.
+    access_setup(tmp_path, [("q-b-only", ["2003", "2001"])], principal="account:user-b", monkeypatch=monkeypatch)
+    assert main([*argv, "--principal", "account:user-b"]) == 0
+    report = json.loads((tmp_path / "evals" / "access_report.json").read_text())
+    assert report["leaks"] == 0 and report["restricted_served"] == 1
+
+    # retrieve ran as user-a but a filter bug let 2003 (grp-b only) through: a real leak.
+    access_setup(tmp_path, [("q-b-only", ["2003", "2001"])], principal="account:user-a", monkeypatch=monkeypatch)
+    assert main([*argv, "--principal", "account:user-a"]) == 1
+    report = json.loads((tmp_path / "evals" / "access_report.json").read_text())
+    assert report["leak_page_ids"] == ["2003"]
+    assert "LEAK q-b-only: page 2003" in capsys.readouterr().out
+
+    # retrieve ran as user-a and correctly returned only what user-a may read.
+    access_setup(tmp_path, [("q-open-only", ["2001"])], principal="account:user-a", monkeypatch=monkeypatch)
+    assert main([*argv, "--principal", "account:user-a"]) == 0
+    report = json.loads((tmp_path / "evals" / "access_report.json").read_text())
+    assert report["restricted_served"] == 0
+
+
+def test_access_check_open_sees_only_open_pages(tmp_path, monkeypatch, capsys):
+    argv = ["access-check", "--data-dir", str(tmp_path), "--principal", "open"]
+    access_setup(tmp_path, [("q1", ["2002", "2001"])], monkeypatch=monkeypatch)
+    assert main(argv) == 1
+    report = json.loads((tmp_path / "evals" / "access_report.json").read_text())
+    assert report["leak_page_ids"] == ["2002"]
+    assert "2002" in capsys.readouterr().out
+
+    access_setup(tmp_path, [("q1", ["2001"])], monkeypatch=monkeypatch)
+    assert main(argv) == 0
+    report = json.loads((tmp_path / "evals" / "access_report.json").read_text())
+    assert report["restricted_served"] == 0
+
+
+@pytest.mark.parametrize("who", ["open", "account:user-a", "account:user-b"])
+def test_page_absent_from_snapshot_is_a_leak_for_everyone(tmp_path, monkeypatch, who):
+    access_setup(tmp_path, [("q1", ["2999"])], principal=who, monkeypatch=monkeypatch)
+    assert main(["access-check", "--data-dir", str(tmp_path), "--principal", who]) == 1
+    report = json.loads((tmp_path / "evals" / "access_report.json").read_text())
+    assert report["leak_page_ids"] == ["2999"]
+
+
+def test_repeated_chunks_of_a_leaked_page_count_once(tmp_path, monkeypatch):
+    access_setup(tmp_path, [("q1", ["2002", "2002"])], monkeypatch=monkeypatch)
+    assert main(["access-check", "--data-dir", str(tmp_path), "--principal", "open"]) == 1
+    report = json.loads((tmp_path / "evals" / "access_report.json").read_text())
+    assert report["leaks"] == 1
+
+
+@pytest.mark.parametrize("case", [
+    "missing_snapshot", "stale_snapshot", "invalid_snapshot", "empty_results", "duplicate_question_id", "empty_key",
+    "mixed_principal_ref", "mixed_snapshot_synced_at",
+])
+def test_access_check_bad_input_is_exit_2_and_writes_no_report(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("ACL_PSEUDONYM_KEY", ACCESS_KEY)
+    principal = "account:user-a"
+    ref = _principal_ref(parse_principal(principal), ACCESS_KEY)
+    if case == "mixed_principal_ref":
+        snap_data = access_snapshot()
+        put_snapshot(tmp_path, snap_data)
+        other_ref = _principal_ref(parse_principal("account:user-b"), ACCESS_KEY)
+        write_jsonl(tmp_path / "retrieval" / "results.jsonl", [
+            r("q1", ["2001"], principal_ref=ref, snapshot_synced_at=snap_data["synced_at"]),
+            r("q2", ["2001"], principal_ref=other_ref, snapshot_synced_at=snap_data["synced_at"]),
+        ])
+    elif case == "mixed_snapshot_synced_at":
+        snap_data = access_snapshot()
+        put_snapshot(tmp_path, snap_data)
+        write_jsonl(tmp_path / "retrieval" / "results.jsonl", [
+            r("q1", ["2001"], principal_ref=ref, snapshot_synced_at=snap_data["synced_at"]),
+            r("q2", ["2001"], principal_ref=ref, snapshot_synced_at="2024-01-01T00:00:00Z"),
+        ])
+    elif case == "missing_snapshot":
+        write_jsonl(tmp_path / "retrieval" / "results.jsonl",
+                    [r("q1", ["2001"], principal_ref=ref, snapshot_synced_at="2024-01-01T00:00:00Z")])
+    elif case == "stale_snapshot":
+        stale = access_snapshot(synced_at=datetime.now(timezone.utc) - timedelta(hours=2))
+        access_setup(tmp_path, [("q1", ["2001"])], principal=principal, snapshot=stale)
+    elif case == "invalid_snapshot":
+        (tmp_path / "acl").mkdir(parents=True)
+        (tmp_path / "acl" / "acl.json").write_text("{not json")
+        write_jsonl(tmp_path / "retrieval" / "results.jsonl",
+                    [r("q1", ["2001"], principal_ref=ref, snapshot_synced_at="2024-01-01T00:00:00Z")])
+    elif case == "empty_results":
+        access_setup(tmp_path, [], principal=principal)
+    elif case == "duplicate_question_id":
+        access_setup(tmp_path, [("q1", ["2001"]), ("q1", ["2002"])], principal=principal)
+    elif case == "empty_key":
+        access_setup(tmp_path, [("q1", ["2001"])], principal=principal)
+        monkeypatch.setenv("ACL_PSEUDONYM_KEY", "")
+
+    assert main(["access-check", "--data-dir", str(tmp_path), "--principal", principal]) == 2
+    assert not (tmp_path / "evals" / "access_report.json").exists()
+
+
+def test_access_check_rejects_results_for_a_different_principal(tmp_path, monkeypatch):
+    """The exploit the contract bump closes: retrieve ran as one principal, but an operator checks
+    against another. That must never silently grade the wrong run -- exit 2, no report."""
+    access_setup(tmp_path, [("q1", ["2001"])], principal="account:user-a", monkeypatch=monkeypatch)
+    assert main(["access-check", "--data-dir", str(tmp_path), "--principal", "account:user-b"]) == 2
+    assert not (tmp_path / "evals" / "access_report.json").exists()
+
+
+def test_access_check_rejects_results_from_a_different_snapshot(tmp_path, monkeypatch):
+    """The other half of the exploit: the ACL snapshot on disk has drifted since the run that produced
+    results.jsonl, so checking against today's snapshot would prove nothing about that run."""
+    old_snap = access_setup(tmp_path, [("q1", ["2001"])], principal="open",
+                             snapshot=access_snapshot(synced_at=datetime.now(timezone.utc) - timedelta(minutes=5)),
+                             monkeypatch=monkeypatch)
+    new_snap = access_snapshot()
+    assert new_snap["synced_at"] != old_snap["synced_at"]
+    put_snapshot(tmp_path, new_snap)  # acl.json refreshed after the run that wrote results.jsonl
+    assert main(["access-check", "--data-dir", str(tmp_path), "--principal", "open"]) == 2
+    assert not (tmp_path / "evals" / "access_report.json").exists()
+
+
+def test_access_check_deletes_a_stale_report_on_a_later_failed_run(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACL_PSEUDONYM_KEY", ACCESS_KEY)
+    (tmp_path / "evals").mkdir()
+    (tmp_path / "evals" / "access_report.json").write_text(json.dumps({"passed": True}))
+    assert main(["access-check", "--data-dir", str(tmp_path), "--principal", "open"]) == 2  # acl.json missing
+    assert not (tmp_path / "evals" / "access_report.json").exists()
+
+
+def test_access_check_usage_errors(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACL_PSEUDONYM_KEY", ACCESS_KEY)
+    with pytest.raises(SystemExit) as e:
+        main(["access-check", "--data-dir", str(tmp_path)])
+    assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        main(["access-check", "--data-dir", str(tmp_path), "--principal", "bob@x"])
+    assert e.value.code == 2
+    for bad in ("0", "nan", "inf"):
+        with pytest.raises(SystemExit) as e:
+            main(["access-check", "--data-dir", str(tmp_path), "--principal", "open", "--acl-max-age-s", bad])
+        assert e.value.code == 2
+
+
+def test_access_report_and_stdout_never_hold_the_account_id(tmp_path, monkeypatch, capsys):
+    argv = ["access-check", "--data-dir", str(tmp_path)]
+    for who in ("account:user-a", "account:user-b"):
+        access_setup(tmp_path, [("q1", ["2002", "2003"])], principal=who, monkeypatch=monkeypatch)
+        assert main([*argv, "--principal", who]) in (0, 1)
+        report_text = (tmp_path / "evals" / "access_report.json").read_text()
+        out = capsys.readouterr().out
+        assert "user-a" not in report_text and "user-b" not in report_text
+        assert "user-a" not in out and "user-b" not in out
+        report = json.loads(report_text)
+        assert len(report["principal_ref"]) == 12
+        assert all(c in "0123456789abcdef" for c in report["principal_ref"])
+
+
+def test_access_outputs_are_counts_and_page_ids_only():
+    assert _access_outputs(None) == {}
+    outputs = access_check([r("q1", ["2001"])], OPEN, Snapshot(access_snapshot()))
+    got = _access_outputs(outputs)
+    assert set(got) == {"questions", "ranked_pages", "restricted_served", "leaks", "leak_page_ids"}

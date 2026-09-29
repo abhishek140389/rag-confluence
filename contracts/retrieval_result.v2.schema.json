@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "retrieval_result",
+  "description": "retrieve -> evals. One line per golden question in data/retrieval/results.jsonl. ranked is best first and may repeat a page (one entry per chunk); evals collapses it to pages. principal_ref and snapshot_synced_at record which principal and ACL snapshot produced this line, so a consumer (e.g. evals access-check) can refuse to grade a result against a different principal or a drifted snapshot. version=2: adds principal_ref, snapshot_synced_at (both required).",
+  "type": "object",
+  "required": ["schema_version", "question_id", "principal_ref", "snapshot_synced_at", "ranked"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 2},
+    "question_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]+(?![\\s\\S])"},
+    "principal_ref": {"type": "string", "pattern": "^(open|[0-9a-f]{12})(?![\\s\\S])"},
+    "snapshot_synced_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
+    },
+    "ranked": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["page_id", "chunk_id"],
+        "additionalProperties": false,
+        "properties": {
+          "page_id": {"type": "string", "pattern": "^[0-9]+(?![\\s\\S])"},
+          "chunk_id": {"type": "string", "minLength": 1},
+          "score": {"type": "number"}
+        }
+      }
+    }
+  }
+}
