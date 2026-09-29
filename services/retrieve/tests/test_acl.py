@@ -346,6 +346,27 @@ def test_run_writes_only_readable_pages_for_open_and_the_owner_sees_more(tmp_pat
     assert pages("--principal", f"account:{OWNER}") == {"1001", "1002", "1003"}
 
 
+def test_run_stamps_every_line_with_schema_v2_principal_ref_and_snapshot_synced_at(tmp_path, monkeypatch):
+    monkeypatch.delenv("RETRIEVE_PRINCIPAL", raising=False)
+    monkeypatch.setenv("ACL_PSEUDONYM_KEY", KEY)
+    acl_path = put_now(tmp_path)
+    (tmp_path / "golden.jsonl").write_text("".join(
+        json.dumps({"id": qid, "question": "how do things work", "expected_page_ids": ["1001"]}) + "\n"
+        for qid in ("q1", "q2")))
+
+    assert main(["run", "--data-dir", str(tmp_path), "--mode", "hybrid",
+                 "--principal", f"account:{OWNER}"], make_backends=make()) == 0
+
+    expected_ref = principal_ref(parse_principal(f"account:{OWNER}"), KEY)
+    expected_synced_at = json.loads(acl_path.read_text())["synced_at"]
+    lines = [json.loads(x) for x in (tmp_path / "retrieval" / "results.jsonl").read_text().splitlines()]
+    assert len(lines) == 2
+    for line in lines:
+        assert line["schema_version"] == 2
+        assert line["principal_ref"] == expected_ref
+        assert line["snapshot_synced_at"] == expected_synced_at
+
+
 def test_principal_flag_overrides_env_and_bad_values_are_startup_errors(tmp_path, monkeypatch, capsys):
     put_now(tmp_path)
     monkeypatch.setenv("ACL_PSEUDONYM_KEY", KEY)

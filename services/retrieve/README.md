@@ -1,5 +1,5 @@
 # retrieve
-Question -> ranked chunks. Writes `data/retrieval/results.jsonl` (contract `contracts/retrieval_result.v1.schema.json`) for evals, or prints hits for one question.
+Question -> ranked chunks. Writes `data/retrieval/results.jsonl` (contract `contracts/retrieval_result.v2.schema.json`) for evals, or prints hits for one question.
 
 - Vector branch: LangChain `PGVectorStore.similarity_search` (bge-small, via `libs/rag_store`).
 - Keyword branch: own SQL on the `content_tsv` column: OR of the question's words (`keyword_query`, letters and digits only, so nothing acts as query syntax), `to_tsquery('english', ...)`, ranked by `ts_rank_cd`.

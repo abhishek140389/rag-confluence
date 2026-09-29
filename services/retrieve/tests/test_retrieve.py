@@ -16,7 +16,7 @@ class OpenAcl:
 
     def current(self):
         pages = {p: {"version": 3} for p in self.page_ids}
-        return AclView(Snapshot({"pages": pages}), frozenset(pages), 0.0)
+        return AclView(Snapshot({"pages": pages, "synced_at": "2024-01-01T00:00:00Z"}), frozenset(pages), 0.0)
 
 
 ALL_PAGES = tuple(str(i) for i in range(0, 100))
@@ -155,7 +155,8 @@ def test_run_writes_one_contract_valid_result_per_golden_question_in_order(tmp_p
     out = tmp_path / "retrieval" / "results.jsonl"
     lines = [json.loads(x) for x in out.read_text().splitlines()]
     assert [x["question_id"] for x in lines] == ["b-question", "a-question"]
-    assert all(x["schema_version"] == 1 and x["ranked"] for x in lines)
+    assert all(x["schema_version"] == 2 and x["ranked"] for x in lines)
+    assert all(x["principal_ref"] == "open" and x["snapshot_synced_at"] == "2024-01-01T00:00:00Z" for x in lines)
     assert [p.name for p in out.parent.iterdir()] == ["results.jsonl"]
 
 
@@ -199,7 +200,7 @@ def test_keyword_query_drops_absurdly_long_words_and_words_with_no_letters_or_di
 
 def test_a_contract_invalid_result_is_a_clean_error_naming_the_question(tmp_path, capsys):
     write_golden(tmp_path, [("q1", "some question text")])
-    b, _ = backends(vector=["abc:0:0"], acl=OpenAcl("abc"))  # page id "abc" breaks retrieval_result.v1
+    b, _ = backends(vector=["abc:0:0"], acl=OpenAcl("abc"))  # page id "abc" breaks retrieval_result.v2
     assert main(["run", "--data-dir", str(tmp_path), "--mode", "vector"], make_backends=lambda *a, **k: b) == 2
     assert "q1" in capsys.readouterr().err
     assert not (tmp_path / "retrieval").exists()  # nothing half-written

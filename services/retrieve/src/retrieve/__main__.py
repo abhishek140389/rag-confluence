@@ -237,7 +237,7 @@ def _log_check(acl: AclGuard, request_id: str, view: AclView, dropped_acl: int, 
 
 def retrieve(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP,
              request_id: str = "-") -> list[dict]:
-    """search(), shaped as retrieval_result.v1 `ranked` items."""
+    """search(), shaped as retrieval_result.v2 `ranked` items."""
     return [{"page_id": d.metadata["page_id"], "chunk_id": d.metadata["chunk_id"], "score": s}
             for d, s in search(question, backends, mode, fetch=fetch, top=top, request_id=request_id)]
 
@@ -312,14 +312,21 @@ def routes(backends: Backends, mode: str, fetch: int = FETCH) -> dict[str, Route
 
 
 def run(data_dir: Path, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP) -> int:
-    """Answer every golden question and write data/retrieval/results.jsonl for evals."""
+    """Answer every golden question and write data/retrieval/results.jsonl for evals. The principal_ref and
+    snapshot_synced_at stamp is captured once at run start, before any question is answered; if the underlying
+    ACL snapshot changes mid-run, later questions are filtered against the new snapshot but the file is still
+    stamped with the original one, so access-check will correctly reject the file for a snapshot mismatch
+    rather than silently mixing two snapshots' worth of filtering under one stamp (retrieval_result.v2)."""
     golden = load_jsonl(data_dir / "golden.jsonl", "golden.v1")
+    view = backends.acl.current()
+    ref = backends.acl.ref
+    synced_at = view.snapshot.data["synced_at"]
     lines = []
     for q in golden:
-        record = {"schema_version": 1, "question_id": q["id"],
+        record = {"schema_version": 2, "question_id": q["id"], "principal_ref": ref, "snapshot_synced_at": synced_at,
                   "ranked": retrieve(q["question"], backends, mode, fetch=fetch, top=top, request_id=q["id"])}
         try:
-            check(record, "retrieval_result.v1")
+            check(record, "retrieval_result.v2")
         except ValidationError as e:
             raise ValueError(f"question {q['id']}: invalid retrieval result ({e.message})") from e
         lines.append(json.dumps(record) + "\n")
