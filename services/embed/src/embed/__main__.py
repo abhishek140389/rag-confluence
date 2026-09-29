@@ -193,6 +193,7 @@ def run(
     allow_empty: bool = False,
     verify: bool = False,
     list_store_ids: Callable[[], set] | None = None,
+    writer: object | None = None,
 ) -> EmbedResult:
     """Sync data/chunks/*.jsonl into the store. Token stats cover only pages embedded this run.
     Raises if data/chunks is missing, or if it is empty while pages are stored, unless allow_empty
@@ -210,7 +211,15 @@ def run(
     --verify: list_store_ids() (typically rag_store.list_chunk_ids against Postgres) is called
     first. If it raises, this propagates before anything is touched: no deletes happen. Otherwise
     a page whose manifest hash matches but whose rows are missing from the store is re-embedded
-    anyway, and at the end any store id with no corresponding live manifest entry is deleted."""
+    anyway, and at the end any store id with no corresponding live manifest entry is deleted.
+
+    writer: when given (build_store attaches one for the real pgvector store; see AtomicWriter),
+    every store write below goes through it instead of store.add_documents()/store.delete(), so a
+    page's new chunks and its stale ones land in one transaction (rag_store.replace_page), and a
+    batch of deletes (the gone-pages pass, the orphan pass) runs in one transaction too
+    (rag_store.delete_pages). None (the default, and what every test using a generic VectorStore
+    like InMemoryVectorStore gets) keeps the old two-call behaviour, unchanged: this parameter only
+    changes HOW a write reaches the store, never when or which ids are written."""
     chunks_dir, manifest_path = data_dir / "chunks", data_dir / "embed" / "manifest.json"
     if not chunks_dir.is_dir():
         raise FileNotFoundError(f"{chunks_dir} not found: run the chunk stage first")
@@ -244,7 +253,10 @@ def run(
             live.add(pid)
             dirty_ids = sorted(set(pages.get(pid, {}).get("ids", [])))
             if dirty_ids:
-                store.delete(ids=dirty_ids)
+                if writer is not None:
+                    writer.delete(dirty_ids)
+                else:
+                    store.delete(ids=dirty_ids)
                 if store_ids is not None:
                     store_ids -= set(dirty_ids)
             pages.pop(pid, None)
@@ -269,14 +281,16 @@ def run(
         # them up.
         pages[pid] = {"hash": None, "ids": sorted(set(old_ids) | set(new_ids))}
         save()
-        if docs:
-            store.add_documents(docs, ids=new_ids)
-            if store_ids is not None:
-                store_ids |= set(new_ids)
-        if stale := sorted(set(old_ids) - set(new_ids)):
-            store.delete(ids=stale)
-            if store_ids is not None:
-                store_ids -= set(stale)
+        stale = sorted(set(old_ids) - set(new_ids))
+        if writer is not None:
+            writer.replace_page(docs, new_ids, stale)  # one transaction: add + stale-delete together
+        else:
+            if docs:
+                store.add_documents(docs, ids=new_ids)
+            if stale:
+                store.delete(ids=stale)
+        if store_ids is not None:
+            store_ids = (store_ids | set(new_ids)) - set(stale)
         pages[pid] = {"hash": digest, "ids": new_ids}
         save()
 
@@ -297,7 +311,10 @@ def run(
         )
     for pid in gone:
         if pages[pid]["ids"]:
-            store.delete(ids=pages[pid]["ids"])
+            if writer is not None:
+                writer.delete(pages[pid]["ids"])
+            else:
+                store.delete(ids=pages[pid]["ids"])
             if store_ids is not None:
                 store_ids -= set(pages[pid]["ids"])
         del pages[pid]
@@ -309,7 +326,10 @@ def run(
         for entry in pages.values():
             expected |= set(entry.get("ids") or [])
         if orphans := sorted(store_ids - expected):
-            store.delete(ids=orphans)
+            if writer is not None:
+                writer.delete(orphans)
+            else:
+                store.delete(ids=orphans)
             store_ids -= set(orphans)
             r.orphans_removed = len(orphans)
         log.info("embed.verify orphans_deleted=%d", r.orphans_removed)
@@ -333,17 +353,54 @@ def run(
     return r
 
 
+class AtomicWriter:
+    """Binds rag_store's one-transaction replace_page()/delete_pages() to one dsn and embeddings
+    model, so run() can call store writes through it instead of the plain VectorStore
+    add_documents()/delete() (see run()'s `writer` parameter). Only build_store (the real wiring)
+    constructs one: a test's own fake build() returns a plain (store, count_tokens, created) with no
+    writer, so it keeps exercising the old two-call path against InMemoryVectorStore, unchanged.
+
+    Holds ONE sync engine for its whole lifetime (built here, once, on construction), reused for
+    every replace_page()/delete_pages() call a run makes, and closed exactly once via close()
+    (_build_and_run calls it when the run ends, success or failure). Without this, every single
+    call would open and dispose its own throwaway connection (rag_store.replace_page's own
+    dsn-as-string path does exactly that, by design, for callers that only ever call it once) --
+    fine for one page, wasteful over a whole --rebuild's worth of pages (a fresh TCP+auth handshake
+    per page)."""
+
+    def __init__(self, dsn: str, embeddings: object):
+        from rag_store import _engine
+
+        self.embeddings = embeddings
+        self._engine = _engine(dsn)  # one connection-pool engine, reused for the run's lifetime
+
+    def replace_page(self, docs: list[Document], new_ids: list[str], stale_ids: list[str]) -> None:
+        from rag_store import replace_page
+
+        replace_page(self._engine, self.embeddings, docs, new_ids, stale_ids)
+
+    def delete(self, ids: list[str]) -> None:
+        from rag_store import delete_pages
+
+        delete_pages(self._engine, ids)
+
+    def close(self) -> None:
+        self._engine.dispose()
+
+
 def build_store(dsn: str, model_name: str = MODEL):
     """Real wiring: local embedding model + the pgvector table (rag_store owns its shape).
-    Returns (store, count_tokens, created); created=True means the table is new and empty.
-    Heavy imports live here so gate tests, and a no-change run, stay fast: this is the one place
-    that actually loads the embedding model."""
+    Returns (store, count_tokens, created, writer); created=True means the table is new and empty.
+    `writer` is an AtomicWriter bound to this dsn and embeddings model, so a real run always writes
+    atomically (see run()'s `writer` parameter). The caller (_build_and_run) must call
+    writer.close() when the run ends. Heavy imports live here so gate tests, and a no-change run,
+    stay fast: this is the one place that actually loads the embedding model."""
     from rag_store import make_embeddings, open_store
 
     emb = make_embeddings(model_name)
     store, created = open_store(dsn, emb, writer=True)
     tokenizer = emb._client.tokenizer
-    return store, lambda text: len(tokenizer(text)["input_ids"]), created
+    return store, lambda text: len(tokenizer(text)["input_ids"]), created, AtomicWriter(dsn, emb)
 
 
 def _report(path: Path, mode: str, result: str, started: str, counts: dict) -> None:
@@ -384,16 +441,30 @@ def _build_and_run(
     (table_exists() would then say True, every hash would still match, and the run would silently
     no-op as no_change). The `if created:` delete right after build() returns is kept as a second
     safety net for the ordinary case where nothing decided in advance that the table was missing
-    (e.g. a genuinely first-ever run with no prior exists() check at all)."""
+    (e.g. a genuinely first-ever run with no prior exists() check at all).
+
+    writer.close() (when build() returned one) always runs before this returns, success or
+    failure: this is the writer's whole lifetime (see AtomicWriter's docstring), and this function
+    is the only place both its construction (build()) and its last use (run()) are in scope."""
     if not exists(dsn):
         manifest_path.unlink(missing_ok=True)
-    store, count_tokens, created = build(dsn, MODEL)
+    built = build(dsn, MODEL)
+    # build_store (the real one) returns a 4th item, an AtomicWriter; a test's injected fake build()
+    # keeps returning the old 3-tuple, which means no atomic writer and the old two-call behaviour
+    # in run() (see run()'s `writer` parameter). Accepting either arity here means no existing test's
+    # fake build() needs to change shape just because the real one gained atomic writes.
+    store, count_tokens, created = built[0], built[1], built[2]
+    writer = built[3] if len(built) > 3 else None
     if created:  # empty table (new database, or just dropped): a leftover manifest would skip everything
         manifest_path.unlink(missing_ok=True)
-    return run(
-        data_dir, store, count_tokens=count_tokens, model_name=MODEL,
-        allow_empty=allow_empty, verify=verify, list_store_ids=list_store_ids,
-    )
+    try:
+        return run(
+            data_dir, store, count_tokens=count_tokens, model_name=MODEL,
+            allow_empty=allow_empty, verify=verify, list_store_ids=list_store_ids, writer=writer,
+        )
+    finally:
+        if writer is not None:
+            writer.close()
 
 
 def main(

@@ -496,3 +496,157 @@ def _digest_of(path):
     import hashlib
 
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# --- U7: run() writes through `writer` (AtomicWriter-shaped) instead of store.add_documents/delete
+# --- when one is given; None (every test above) keeps the old two-call behaviour, unchanged. -----
+
+
+class RecordingWriter:
+    """Stands in for embed.__main__.AtomicWriter: records calls instead of touching a real store,
+    so these tests never need a real Postgres connection."""
+
+    def __init__(self):
+        self.replace_calls: list[tuple] = []
+        self.delete_calls: list[list[str]] = []
+
+    def replace_page(self, docs, new_ids, stale_ids):
+        self.replace_calls.append((list(docs), list(new_ids), list(stale_ids)))
+
+    def delete(self, ids):
+        self.delete_calls.append(list(ids))
+
+
+def test_writer_given_a_new_page_calls_replace_page_once_not_store_add_documents(tmp_path):
+    emb, store = make_store()
+    store.add_documents = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not be called"))
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "hello")])
+    w = RecordingWriter()
+
+    r = go(tmp_path, store, writer=w)
+
+    assert r.pages_embedded == 1
+    assert len(w.replace_calls) == 1
+    docs, new_ids, stale_ids = w.replace_calls[0]
+    assert new_ids == ["1:0:0"] and stale_ids == [] and docs[0].page_content.endswith("hello")
+
+
+def test_writer_given_an_edited_page_passes_new_docs_and_stale_ids_in_one_call(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "old"), chunk("1", 0, 1, "second")])
+    go(tmp_path, store)  # first run: no writer, seeds the store the ordinary way
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "new", version=2)])
+    store.add_documents = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not be called"))
+    store.delete = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not be called"))
+    w = RecordingWriter()
+
+    go(tmp_path, store, writer=w)
+
+    assert len(w.replace_calls) == 1  # add and stale-delete arrive together, not as two writer calls
+    docs, new_ids, stale_ids = w.replace_calls[0]
+    assert new_ids == ["1:0:0"] and stale_ids == ["1:0:1"]
+    assert w.delete_calls == []
+
+
+def test_writer_given_gone_pages_call_delete_not_store_delete(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    write_chunks(tmp_path, "2", [chunk("2", 0, 0, "b")])
+    go(tmp_path, store)
+    (tmp_path / "chunks" / "2.jsonl").unlink()
+    store.delete = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not be called"))
+    w = RecordingWriter()
+
+    r = go(tmp_path, store, writer=w)
+
+    assert r.pages_deleted == 1
+    assert w.delete_calls == [["2:0:0"]]
+
+
+def test_writer_given_orphans_call_delete_not_store_delete(tmp_path):
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "one"), chunk("1", 0, 1, "two")])
+    go(tmp_path, store)
+    (tmp_path / "embed" / "manifest.json").unlink()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "one", version=2)])  # page shrinks to one chunk
+    store.delete = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not be called"))
+    w = RecordingWriter()
+
+    r = go(tmp_path, store, verify=True, writer=w, list_store_ids=lambda: set(stored_ids(store)))
+
+    assert r.orphans_removed == 1
+    assert w.delete_calls == [["1:0:1"]]
+
+
+def test_writer_is_not_called_when_a_page_has_nothing_new_or_stale_to_write(tmp_path):
+    """Only pages that actually changed reach the writer at all (has_changes()/the skip check are
+    unaffected by this unit): an unchanged page must not produce an empty replace_page() call."""
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "a")])
+    go(tmp_path, store)
+    w = RecordingWriter()
+
+    r = go(tmp_path, store, writer=w)
+
+    assert r.pages_skipped == 1
+    assert w.replace_calls == [] and w.delete_calls == []
+
+
+def test_atomic_writer_builds_its_engine_once_and_reuses_it_across_calls(monkeypatch):
+    """Review fix: AtomicWriter must not open (and dispose) a fresh engine/connection on every
+    single replace_page()/delete() call -- it must build ONE engine on construction and reuse it
+    for every call during its lifetime, closing it only once via close()."""
+    import rag_store
+    from embed.__main__ import AtomicWriter
+
+    engine_calls = []
+
+    class FakeEngine:
+        def __init__(self):
+            self.disposed = False
+
+        def dispose(self):
+            self.disposed = True
+
+    def fake_engine(dsn):
+        e = FakeEngine()
+        engine_calls.append(e)
+        return e
+
+    replace_calls, delete_calls = [], []
+    monkeypatch.setattr(rag_store, "_engine", fake_engine)
+    monkeypatch.setattr(rag_store, "replace_page", lambda engine, *a, **k: replace_calls.append(engine))
+    monkeypatch.setattr(rag_store, "delete_pages", lambda engine, *a, **k: delete_calls.append(engine))
+
+    w = AtomicWriter("postgresql://ignored", object())
+    assert len(engine_calls) == 1  # built once, on construction
+
+    w.replace_page([], [], [])
+    w.replace_page([], [], [])
+    w.delete(["x"])
+
+    assert len(engine_calls) == 1  # still just the one: no new engine per call
+    assert replace_calls == [engine_calls[0], engine_calls[0]]  # same engine object, every call
+    assert delete_calls == [engine_calls[0]]
+    assert engine_calls[0].disposed is False  # not yet closed: the caller (a run) still owns it
+
+    w.close()
+    assert engine_calls[0].disposed is True
+
+
+def test_writer_given_a_poison_pages_cleanup_delete_goes_through_it_too(tmp_path):
+    """Review fix: the poison-page cleanup delete (dirty_ids, in the exception handler) is a 4th
+    write site that must also honour `writer` when one is given -- run()'s own docstring claims
+    every write goes through it, and before this fix this one site still called store.delete()
+    directly even with a writer present."""
+    emb, store = make_store()
+    write_chunks(tmp_path, "1", [chunk("1", 0, 0, "will be poisoned")])
+    go(tmp_path, store)  # page 1 has old rows in the store now
+    write_chunks(tmp_path, "1", [{**chunk("1", 0, 0, "poisoned"), "text": ""}])  # now fails validation
+    store.delete = lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not be called"))
+    w = RecordingWriter()
+
+    r = go(tmp_path, store, writer=w)
+
+    assert r.pages_failed == 1
+    assert w.delete_calls == [["1:0:0"]]
