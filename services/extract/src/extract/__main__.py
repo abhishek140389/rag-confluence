@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from rag_common import check, prune, write_atomic
+from rag_common import ValidationError, check, prune, sweep_tmp, write_atomic
 from rag_common.redact import patterns_fingerprint, redact, redact_section
 
 from .formats import (
@@ -162,6 +162,7 @@ def extract_one(raw: dict, data: bytes) -> tuple[dict, bool]:
 def run(data_dir: Path) -> ExtractResult:
     raw_dir, out_dir = data_dir / "raw" / "attachments", data_dir / "extracted"
     out_dir.mkdir(parents=True, exist_ok=True)
+    sweep_tmp(out_dir)
     failed_path = out_dir / "_failed.jsonl"
     manifest_path = out_dir / "_manifest.json"
 
@@ -188,11 +189,24 @@ def run(data_dir: Path) -> ExtractResult:
                     and manifest.get(raw["id"]) == EXTRACTOR_VERSION
                 )
                 if cached:
+                    safe_title = redact(strip_control_chars(raw["title"]))[0]
+                    if existing["page_id"] != raw["page_id"] or existing["title"] != safe_title:
+                        # Same bytes (source_sha256 unchanged), so the extractor is not re-run,
+                        # but the attachment now belongs to a different page_id/title (e.g. moved
+                        # to a page with different access): the stored record must follow, or a
+                        # cache hit silently keeps serving the old page_id forever, past a permission
+                        # change on the new page.
+                        existing["page_id"] = raw["page_id"]
+                        existing["title"] = safe_title
+                        check(existing, "extracted_attachment.v2")
+                        write_atomic(out_path, json.dumps(existing, ensure_ascii=False))
                     r.cached += 1
                     continue
-            except (KeyError, TypeError, ValueError, UnicodeDecodeError):
-                pass  # corrupt/old-shape output (bad UTF-8, non-dict JSON, missing keys): fall
-                # through and re-extract. json.JSONDecodeError is already a ValueError subclass.
+            except (KeyError, TypeError, ValueError, UnicodeDecodeError, ValidationError):
+                pass  # corrupt/old-shape output (bad UTF-8, non-dict JSON, missing keys), or a
+                # rewrite (e.g. a title that strips to empty) that would produce a record violating
+                # extracted_attachment.v2: fall through and re-extract from raw bytes instead of
+                # writing an invalid record. json.JSONDecodeError is already a ValueError subclass.
 
         bin_path = f.with_suffix(".bin")
         if not bin_path.exists():
