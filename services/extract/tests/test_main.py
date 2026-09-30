@@ -132,6 +132,63 @@ def test_run_skips_unchanged_attachment_on_second_run(tmp_path, monkeypatch):
     assert len(calls) == 1  # extract_one was not called again
 
 
+def test_run_cache_hit_rewrites_page_id_without_reextracting(tmp_path, monkeypatch):
+    raw = _raw_attachment()
+    _write_raw(tmp_path, raw, b"hello world")
+
+    calls = []
+    import extract.__main__ as main_mod
+    real_extract_one = main_mod.extract_one
+
+    def counting_extract_one(raw, data):
+        calls.append(1)
+        return real_extract_one(raw, data)
+
+    monkeypatch.setattr(main_mod, "extract_one", counting_extract_one)
+    run(tmp_path)
+    assert len(calls) == 1
+
+    moved_raw = _raw_attachment(id_="att1")  # same id -> same output path, same sha256
+    moved_raw["page_id"] = "999"  # moved to a different (possibly restricted) page
+    _write_raw(tmp_path, moved_raw, b"hello world")
+
+    r2 = run(tmp_path)
+    assert r2.cached == 1
+    assert len(calls) == 1  # extract_one was not called again
+
+    out = json.loads((tmp_path / "extracted" / "att1.json").read_text())
+    assert out["page_id"] == "999"
+
+
+def test_run_cache_hit_rewrites_title_redacted_without_reextracting(tmp_path, monkeypatch):
+    raw = _raw_attachment(title="old-name.txt")
+    _write_raw(tmp_path, raw, b"hello world")
+
+    calls = []
+    import extract.__main__ as main_mod
+    real_extract_one = main_mod.extract_one
+
+    def counting_extract_one(raw, data):
+        calls.append(1)
+        return real_extract_one(raw, data)
+
+    monkeypatch.setattr(main_mod, "extract_one", counting_extract_one)
+    run(tmp_path)
+    assert len(calls) == 1
+
+    secret_title = "aws key AKIAABCDEFGHIJKLMNOP.txt"
+    renamed_raw = _raw_attachment(id_="att1", title=secret_title)
+    _write_raw(tmp_path, renamed_raw, b"hello world")
+
+    r2 = run(tmp_path)
+    assert r2.cached == 1
+    assert len(calls) == 1  # extract_one was not called again
+
+    out = json.loads((tmp_path / "extracted" / "att1.json").read_text())
+    assert "AKIAABCDEFGHIJKLMNOP" not in out["title"]
+    assert "[REDACTED:aws-access-key]" in out["title"]
+
+
 def test_run_reextracts_when_patterns_fingerprint_changes(tmp_path, monkeypatch):
     raw = _raw_attachment()
     _write_raw(tmp_path, raw, b"hello world")
@@ -176,6 +233,19 @@ def test_run_failure_is_not_cached_and_retried(tmp_path, monkeypatch):
     r2 = run(tmp_path)
     assert r2.failed == 1
     assert calls["n"] == 2  # retried, not permanently skipped
+
+
+def test_run_sweeps_stray_tmp_files_at_start(tmp_path):
+    raw = _raw_attachment()
+    _write_raw(tmp_path, raw, b"hello world")
+    out_dir = tmp_path / "extracted"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stray = out_dir / "leftover.tmp"
+    stray.write_text("crash-leftover")
+
+    run(tmp_path)
+
+    assert not stray.exists()
 
 
 def test_run_prunes_output_when_raw_removed(tmp_path):
@@ -339,6 +409,45 @@ def test_load_manifest_non_dict_json_returns_empty_dict(tmp_path):
     result = _load_manifest(manifest_path)
     assert result == {}
     result.get("att1")  # must not raise
+
+
+def test_run_cache_hit_unchanged_page_id_and_title_does_not_rewrite_file(tmp_path):
+    """LOW finding: a cache hit where neither page_id nor title changed must skip the rewrite
+    entirely, not touch the file on disk."""
+    raw = _raw_attachment()
+    _write_raw(tmp_path, raw, b"hello world")
+    run(tmp_path)
+    out_path = tmp_path / "extracted" / "att1.json"
+    mtime_before = out_path.stat().st_mtime_ns
+
+    _write_raw(tmp_path, raw, b"hello world")  # identical raw record, still a cache hit
+    r2 = run(tmp_path)
+
+    assert r2.cached == 1
+    assert out_path.stat().st_mtime_ns == mtime_before
+
+
+def test_run_cache_hit_rewrite_to_invalid_title_falls_through_to_reextraction(tmp_path):
+    """Reproduces the reviewer's finding: a cache-hit rewrite whose new title strips to empty
+    (e.g. control-characters-only) must never be written as-is, since extracted_attachment.v2
+    requires a non-empty title. The rewrite must be validated before write_atomic, and on failure
+    fall through to a full extract_one re-extraction, which fails the same way and is handled by
+    the existing per-file failure path (not a crash, not an invalid record left on disk)."""
+    raw = _raw_attachment(title="notes.txt")
+    _write_raw(tmp_path, raw, b"hello world")
+    run(tmp_path)
+
+    renamed_raw = _raw_attachment(id_="att1", title="\x01")  # strips to "" via strip_control_chars
+    _write_raw(tmp_path, renamed_raw, b"hello world")
+
+    r2 = run(tmp_path)
+
+    out_path = tmp_path / "extracted" / "att1.json"
+    assert r2.cached == 0
+    assert r2.failed == 1
+    assert not out_path.exists()  # invalid record never left as the final on-disk state
+    failed = json.loads((tmp_path / "extracted" / "_failed.jsonl").read_text().strip())
+    assert failed["id"] == "att1"
 
 
 def test_run_missing_bin_is_skipped_not_fatal(tmp_path):
