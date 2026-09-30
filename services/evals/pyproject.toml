@@ -19,3 +19,5 @@ packages = ["src/evals"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+markers = ["live: needs a running llm service on LLM_URL (opt-in: uv run pytest -m live)"]
+addopts = "-m 'not live'"

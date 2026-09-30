@@ -1,5 +1,5 @@
 # evals
-Scores retrieval and answers. Pure and deterministic: reads contract-defined files and never calls the services themselves.
+Scores retrieval and answers. `check`/`score`/`answer-score`/`access-check` are pure and deterministic: they read contract-defined files and never call the services themselves. `judge` (faithfulness) is the one exception: it calls `services/llm`, isolated in `evals/judge.py` so the rest of this module stays that way.
 
 ## Retrieval scoring
 - `data/golden.jsonl` (contract `contracts/golden.v1.schema.json`): one question per line, `{id, question, expected_page_ids, notes?}`. Write 30-50 real questions from your own space. Private, gitignored. Format example: `services/evals/golden.example.jsonl`.
@@ -29,7 +29,35 @@ Run (from repo root):
 
 Test: `cd services/evals && uv run pytest` (both retrieval and answer scoring, no network).
 
-Known gaps: no LLM judge for faithfulness or answer correctness; page-level only (no graded relevance, chunk-level correctness or nDCG); pass marks are plan targets, not tuned.
+Known gaps: no LLM judge for answer correctness (reference-answer comparison; `answer_golden.v1`'s `reference_answer` is reserved for this and the faithfulness judge never reads it); page-level only (no graded relevance, chunk-level correctness or nDCG); pass marks are plan targets, not tuned.
+
+## Faithfulness judge (`evals judge`)
+Checks whether an answer only claims things its own cited sources back up -- not correctness against a reference answer (that judge is unbuilt; see "Known gaps" above), and not against everything retrieve returned, only against the blocks the answer actually cited. This matches `answer.v2`'s own prompt rule ("cite every claim with the number of the block it came from"): a claim that is only true because of an uncited block still breaks that promise.
+
+How it works: for each answered (non-refused) result in `data/answers/results.jsonl`, rebuild the numbered source blocks from its citations plus `data/chunks/<page_id>.jsonl` (no contract change: citations already carry `chunk_id` and `title`), send `{sources, question, answer}` to `services/llm` with `purpose=judge`, and ask the model to split the answer into atomic claims and mark each `supported` or not against the sources only. `faithful` = every claim supported. A reply that doesn't parse into that exact shape (see below) fails closed: not faithful, and counted separately in `unparsed` so a judge-format problem is never mistaken for an answer-quality regression. No retry (temperature 0 means a retry repeats the same output).
+
+**Drift guard, run right after `answer run`, nothing else in between.** For every citation of every judged result, `evals judge` checks `data/chunks/<page_id>.jsonl` still has a line with that `chunk_id`, and that its `title` still matches the citation's `title`; either mismatch exits 2 with no report (`re-run answer run`). Residual gap: a chunk whose TEXT changed under the same `chunk_id` and `title` since the answer run is undetected (no mtime check either -- `chunk` rewrites every file on every run regardless of change, so mtime would false-positive constantly). The rule above is the whole mitigation.
+
+Commands (from repo root, needs the online stack: `bash scripts/local_stack.sh start`):
+- `uv run --package rag-evals python -m evals judge [--results data/answers/results.jsonl] [--labels PATH] [--limit N] [--min-faithful 0.85] [--min-agreement 0.80]`
+- Judges every answered result (`refused == false`), in golden order. `--limit N` judges only the first N eligible (cheap dev iteration): a limited run applies no gate (`passed: null`, `limit: N` in the report, summary ends `DEV (limit N, no gate)`, exit 0 regardless of score).
+- Writes `data/evals/judge_report.json`: `prompt_version`, `judge_model_ids`, `answer_model_ids`, `judge_is_answer_model`, `questions_judged`, `faithful_rate`, `claim_support` (supported/total claims pooled), `unparsed`, `unparsed_ids`, `per_question` (`{id, answerable, faithful, parsed, claims, supported, answer_sha256, unsupported}`), `agreement` (null unless `--labels` given), `thresholds`, `failed`, `passed`, `limit`, `usage`.
+- stdout: up to 10 `UNFAITHFUL <id>: <n> of <n> claims unsupported` / `UNPARSED <id>` lines, then `judge-eval judged=N faithful=... claim_support=... unparsed=K agreement=...|- judge_model=<id> same_as_answer=<bool> PASS|FAIL <...>|DEV (limit N, no gate)`.
+- Exit codes: 0 pass (or a `--limit` dev run), 1 below a bar (non-limited run only), 2 unusable input (missing/empty golden or results, a citation drift guard, no eligible results) or an upstream `services/llm` failure (aborts the whole run, deletes any existing report).
+- Bars: `MIN_FAITHFUL = 0.85`, `MIN_AGREEMENT = 0.80` (only gates when `--labels` is given), both set before any real measurement, same as the other thresholds. A bar changes only with a stated reason recorded in `plan.md` "Results", never silently after seeing a score.
+- Same-family limitation: `services/llm`'s judge model defaults to the answer model (Sonnet is gated on this AWS account), so the judge often grades its own model family. `judge_is_answer_model` records this on every run so the report is never read as an independent second opinion when it isn't one.
+
+### Judge-agreement check (owner workflow)
+Proves the judge itself is trustworthy by comparing it to a human on a handful of answers, including deliberately seeded unfaithful ones (an all-faithful sample can't show the judge catching anything). One-time-per-cycle steps:
+1. `evals judge` once, ungated, on a real `answers/results.jsonl`.
+2. Copy that results file. Hand-edit at least 3 of its answers to insert an invented unsupported claim (keep the `[n]` markers).
+3. Re-run `evals judge --results <copy>` to get each edited answer's fresh `answer_sha256`.
+4. Hand-label at least 10 ids (a mix of edited and unedited) into `data/judge_labels.jsonl` (contract `contracts/judge_label.v1.schema.json`, private, gitignored): `{id, answer_sha256, faithful, notes?}`. `answer_sha256` must be the hash from step 3 -- a label pins one specific answer text, and a stale hash (the answer text changed since) is skipped, never scored, and counted in `stale_labels`.
+5. `evals judge --results <copy> --labels data/judge_labels.jsonl [--min-agreement 0.80]`.
+
+`agreement` report block: `{labelled, stale_labels, agree, agreement, judge_yes_human_no, judge_no_human_yes}`. Gate: `agreement >= --min-agreement AND judge_yes_human_no == 0` (a judge that calls an unfaithful answer faithful is the dangerous direction -- one such case fails the gate even if the aggregate `agreement` number would pass). A label id not present in the judged run's `per_question` is a usage error, not a stale label: exit 2.
+
+Test: `cd services/evals && uv run pytest` (fully offline, mocked `complete`). One opt-in live test makes a real Bedrock call through a running `services/llm`: `uv run pytest -m live`, skipped by default.
 
 ## Access check (leak eval)
 Proves the permissions rule actually holds on a run, for one named principal, without needing a golden file of "who may see what".
