@@ -533,7 +533,7 @@ Examples:
 - Multi-turn conversation (history, context carryover)
 - Web-facing deployment (behind a reverse proxy with auth)
 - Graded relevance evals (nDCG, chunk-level correctness)
-- LLM judge for answer faithfulness
+- LLM judge for answer correctness (reference-answer comparison; faithfulness judging now exists, see `evals judge` in `services/evals/README.md`)
 - Heading-level citations (v2 contract for answer_response)
 - Truncated flag propagation (chunk.v1 to answer)
 - Reranker tuning for production scales

@@ -28,6 +28,7 @@ GOOD = {
     "answer_response.v1": ANSWERED,
     "answer_golden.v1": {"id": "a-1", "question": "How so?", "answerable": True, "expected_page_ids": ["1"],
                          "reference_answer": "Like so."},
+    "judge_label.v1": {"id": "a-1", "answer_sha256": "a" * 64, "faithful": True},
     "error.v1": {"schema_version": 1, "code": "internal", "message": "boom"},
     "acl_snapshot.v1": {
         "schema_version": 1, "synced_at": "2030-01-01T12:00:00Z", "scope": {"space_ids": ["9"]},

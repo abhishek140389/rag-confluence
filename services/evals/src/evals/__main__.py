@@ -8,7 +8,7 @@ and never calls retrieval code, so any retriever that writes results.jsonl can b
 Ranks are per page: several chunks of one page use up a single rank.
 
 answer-score does the same for the answer stage: answer_golden.v1 + answer_response.v1 lines in,
-three pass-mark metrics out. Also deterministic. Faithfulness (an LLM judge) is not scored here.
+three pass-mark metrics out. Also deterministic.
 
 access-check is the permissions leak eval: for one principal, reads retrieval_result.v2 lines and
 data/acl/acl.json, and reports any ranked page that principal must not read. It also checks the
@@ -17,18 +17,25 @@ snapshot_synced_at (one retrieve run, one principal, one snapshot), that princip
 --principal, and that snapshot_synced_at must match the snapshot on disk right now -- otherwise the
 file was produced for a different principal or against a different snapshot, and grading it would
 be meaningless. Also file-only, no retrieve call and no DB: it reuses rag_common.acl so the read
-rule exists in one place."""
+rule exists in one place.
+
+judge is the faithfulness judge: the only command here with a network dependency (purpose=judge
+calls to services/llm), isolated in evals.judge so this module's other commands stay pure and
+deterministic. See evals.judge's module docstring for the faithfulness definition and the drift gap."""
 import argparse
 import json
 import math
 import os
 import sys
-from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from rag_common import load_jsonl, write_atomic
 from rag_common.acl import OPEN, allowed_pages, load_snapshot, parse_principal, principal_ref
+from rag_common.http import UpstreamError, post_json
 from rag_common.tracing import flush, safe_kv, traced
+
+from evals.judge import _join_answers, _reject_duplicate_golden, agreement, judge_answers
 
 DEFAULT_ACL_MAX_AGE_S = 3600.0
 
@@ -37,6 +44,8 @@ MIN_RECALL = 0.85  # plan.md target for retrieval, before the LLM is added
 MIN_ANSWERED = 0.85  # answer stage pass marks: set before any measurement, flags not constants
 MIN_CITATION = 0.85
 MIN_REFUSED = 0.80
+MIN_FAITHFUL = 0.85  # set before any measurement, flags not constants
+MIN_AGREEMENT = 0.80
 
 
 def _score_inputs(inputs: dict) -> dict:
@@ -55,11 +64,6 @@ def _score_outputs(outputs: dict | None) -> dict:
 def rank_pages(ranked: list[dict]) -> list[str]:
     """Chunk-level ranking -> page ids, best first, each page at its first appearance."""
     return list(dict.fromkeys(item["page_id"] for item in ranked))
-
-
-def _reject_duplicate_golden(golden: list[dict]) -> None:
-    if dups := sorted(i for i, n in Counter(q["id"] for q in golden).items() if n > 1):
-        raise ValueError(f"duplicate ids in the golden set: {dups}")
 
 
 @traced(name="evals.score", run_type="chain", process_inputs=_score_inputs, process_outputs=_score_outputs)
@@ -108,21 +112,13 @@ def _answer_outputs(outputs: dict | None) -> dict:
 
 @traced(name="evals.answer_score", run_type="chain", process_inputs=_answer_inputs, process_outputs=_answer_outputs)
 def answer_score(golden: list[dict], results: list[dict]) -> dict:
-    """Join on id = request_id (duplicate, extra and missing are errors, as in score()).
+    """
       answerable_answered   answerable questions not refused / answerable questions
       citation_hit          answered answerable with a cited page in expected_page_ids / answered answerable
       citation_precision    distinct cited pages in expected / distinct cited pages (pooled, answered answerable)
       unanswerable_refused  unanswerable questions refused / unanswerable questions"""
     _reject_duplicate_golden(golden)
-    by_id: dict[str, dict] = {}
-    for res in results:
-        if res["request_id"] in by_id:
-            raise ValueError(f"duplicate result for question {res['request_id']}")
-        by_id[res["request_id"]] = res
-    if extra := sorted(set(by_id) - {q["id"] for q in golden}):
-        raise ValueError(f"results for questions not in the golden set: {extra}")
-    if missing := [q["id"] for q in golden if q["id"] not in by_id]:
-        raise ValueError(f"no answer result for questions: {missing}")
+    by_id = _join_answers(golden, results)
     if not any(q["answerable"] for q in golden) or all(q["answerable"] for q in golden):
         raise ValueError("answer_golden needs at least one answerable and one unanswerable question")
 
@@ -287,30 +283,117 @@ def _access_check_command(d: Path, a: argparse.Namespace) -> int:
     return 1 if m["leaks"] else 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def real_complete(llm_url: str) -> Callable[[dict], dict]:
+    return lambda r: post_json(f"{llm_url.rstrip('/')}/complete", r, "llm_request.v1", "llm_response.v1", timeout=120.0)
+
+
+def _load_chunks(chunks_dir: Path, page_ids: set[str]) -> dict[str, dict]:
+    """chunk_id -> chunk.v1 record, for every chunk in every page file referenced by page_ids. A
+    missing page file is not an error here: a citation whose chunk_id then can't be found gets
+    judge.judge_answers' own drift-guard message, the same as a citation missing from an existing file."""
+    by_id: dict[str, dict] = {}
+    for pid in page_ids:
+        f = chunks_dir / f"{pid}.jsonl"
+        if f.exists():
+            for c in load_jsonl(f, "chunk.v1"):
+                by_id[c["chunk_id"]] = c
+    return by_id
+
+
+def _judge_command(d: Path, a: argparse.Namespace, complete: Callable[[dict], dict]) -> int:
+    report_path = d / "evals" / "judge_report.json"
+    agreement_block = None
+    try:
+        golden = load_jsonl(d / "answer_golden.jsonl", "answer_golden.v1")
+        if not golden:
+            raise ValueError("answer_golden.jsonl has no questions")
+        results = load_jsonl(a.results, "answer_response.v1")
+        chunks_by_id = _load_chunks(d / "chunks", {c["page_id"] for res in results for c in res["citations"]})
+        m = judge_answers(golden, results, chunks_by_id, complete, a.limit)
+        if a.labels is not None:
+            agreement_block = agreement(m["per_question"], load_jsonl(a.labels, "judge_label.v1"))
+    except (OSError, ValueError, UpstreamError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        report_path.unlink(missing_ok=True)
+        return 2
+    finally:
+        flush()
+
+    limited = a.limit is not None
+    thresholds = {"min_faithful": a.min_faithful}
+    failed = [] if limited else ["faithful_rate"] if m["faithful_rate"] < a.min_faithful else []
+    if agreement_block is not None:
+        thresholds["min_agreement"] = a.min_agreement
+        if not limited and (agreement_block["labelled"] == 0 or agreement_block["agreement"] < a.min_agreement
+                             or agreement_block["judge_yes_human_no"] > 0):
+            failed.append("agreement")
+
+    report = {"prompt_version": m["prompt_version"], "judge_model_ids": m["judge_model_ids"],
+              "answer_model_ids": m["answer_model_ids"], "judge_is_answer_model": m["judge_is_answer_model"],
+              "questions_judged": m["questions_judged"], "faithful_rate": round(m["faithful_rate"], 4),
+              "claim_support": round(m["claim_support"], 4), "unparsed": m["unparsed"], "unparsed_ids": m["unparsed_ids"],
+              "per_question": m["per_question"], "agreement": agreement_block, "thresholds": thresholds,
+              "failed": failed, "passed": None if limited else not failed, "limit": a.limit, "usage": m["usage"]}
+    write_atomic(report_path, json.dumps(report, indent=2))
+
+    shown = 0
+    for p in m["per_question"]:
+        if shown >= 10:
+            break
+        if not p["parsed"]:
+            print(f"UNPARSED {p['id']}")
+            shown += 1
+        elif not p["faithful"]:
+            print(f"UNFAITHFUL {p['id']}: {p['claims'] - p['supported']} of {p['claims']} claims unsupported")
+            shown += 1
+
+    agr_str = f"{agreement_block['agreement']:.3f}" if agreement_block is not None else "-"
+    judge_model = ",".join(m["judge_model_ids"]) or "-"
+    tail = f"DEV (limit {a.limit}, no gate)" if limited else ("PASS" if not failed else "FAIL " + ",".join(failed))
+    print(f"judge-eval judged={m['questions_judged']} faithful={m['faithful_rate']:.3f} "
+          f"claim_support={m['claim_support']:.3f} unparsed={m['unparsed']} agreement={agr_str} "
+          f"judge_model={judge_model} same_as_answer={m['judge_is_answer_model']} {tail}")
+    return 0 if limited or not failed else 1
+
+
+def main(argv: list[str] | None = None, make_complete: Callable[[], Callable[[dict], dict]] | None = None) -> int:
     """check: validate the golden set against the corpus. score: compute metrics, gate on --min-recall.
     access-check: leak eval for one principal against retrieval_result.v2 and data/acl/acl.json.
-    Exit codes: 0 ok, 1 problems found or below threshold (or leaks found), 2 unusable input."""
+    judge: faithfulness judge over answer_response.v1 results, gate on --min-faithful (and
+    --min-agreement when --labels is given). `make_complete` mirrors answer.main's make_deps: a test
+    injection hook, real runs build a lambda posting to LLM_URL.
+    Exit codes: 0 ok (or a --limit dev run), 1 problems found or below threshold (or leaks found), 2 unusable input."""
     ap = argparse.ArgumentParser(prog="evals")
-    ap.add_argument("command", choices=("check", "score", "answer-score", "access-check"))
+    ap.add_argument("command", choices=("check", "score", "answer-score", "access-check", "judge"))
     ap.add_argument("--data-dir", type=Path, default=Path(os.environ.get("DATA_DIR", "data")))
     ap.add_argument("--k", type=int, default=K)
     ap.add_argument("--min-recall", type=float, default=MIN_RECALL)
     ap.add_argument("--min-answered", type=float, default=MIN_ANSWERED)
     ap.add_argument("--min-citation", type=float, default=MIN_CITATION)
     ap.add_argument("--min-refused", type=float, default=MIN_REFUSED)
+    ap.add_argument("--min-faithful", type=float, default=MIN_FAITHFUL)
+    ap.add_argument("--min-agreement", type=float, default=MIN_AGREEMENT)
     ap.add_argument("--principal", type=str, default=None)
     ap.add_argument("--results", type=Path, default=None)
+    ap.add_argument("--labels", type=Path, default=None)
+    ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--acl-max-age-s", type=float, default=DEFAULT_ACL_MAX_AGE_S)
     a = ap.parse_args(argv)
     if a.k < 1:
         ap.error("--k must be at least 1")
-    for flag in ("min_recall", "min_answered", "min_citation", "min_refused"):
+    for flag in ("min_recall", "min_answered", "min_citation", "min_refused", "min_faithful", "min_agreement"):
         if not (math.isfinite(v := getattr(a, flag)) and 0 <= v <= 1):  # nan would make every gate pass
             ap.error(f"--{flag.replace('_', '-')} must be a number between 0 and 1")
+    if a.limit is not None and a.limit < 1:
+        ap.error("--limit must be an integer >= 1")
     d = a.data_dir
     if a.command == "answer-score":
         return _answer_score_command(d, a)
+    if a.command == "judge":
+        if a.results is None:
+            a.results = d / "answers" / "results.jsonl"
+        complete = (make_complete or (lambda: real_complete(os.environ.get("LLM_URL", "http://127.0.0.1:8002"))))()
+        return _judge_command(d, a, complete)
     if a.command == "access-check":
         if not (math.isfinite(a.acl_max_age_s) and a.acl_max_age_s > 0):
             ap.error("--acl-max-age-s must be a finite number > 0")

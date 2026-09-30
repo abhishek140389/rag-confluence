@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "judge_label",
+  "description": "evals judge input. One hand-labelled verdict per line in data/judge_labels.jsonl (private, no schema_version field: the version is the file name). answer_sha256 pins the label to one specific answer text: a label whose hash does not match the answer currently being judged is stale and is skipped, never scored. version=1",
+  "type": "object",
+  "required": ["id", "answer_sha256", "faithful"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}(?![\\s\\S])"},
+    "answer_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])"},
+    "faithful": {"type": "boolean"},
+    "notes": {"type": "string"}
+  }
+}
