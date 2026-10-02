@@ -270,48 +270,192 @@ function reasonText(resp) {
   return texts.reasons[resp.refusal_reason] || resp.refusal_reason;
 }
 
-function show(resp) {
-  $("result").hidden = false;
-  const refused = resp.refused;
-  $("refusal").hidden = !refused;
-  if (refused) $("refusal").textContent = texts.refusal + " " + reasonText(resp);
-  if (refused) $("answer").replaceChildren(); else renderAnswer($("answer"), resp.answer, citeMap(resp.citations || []));
-  const list = $("source-list");
-  list.replaceChildren();
-  if (!refused) groupSources(resp.citations).forEach((g) => list.appendChild(sourceItem(g)));
-  $("sources").hidden = refused;
-  $("status").textContent = refused ? "No answer." : "Answer ready.";
-  $("meta").textContent = "request " + resp.request_id + (resp.model_id ? " · model " + resp.model_id : "");
+function makeBrandMark(className) {
+  const mark = document.createElement("span");
+  mark.className = className || "brand-mark";
+  for (let i = 0; i < 4; i++) mark.appendChild(document.createElement("span"));
+  return mark;
 }
 
-function fail(message) {
-  $("result").hidden = true;
-  $("error").hidden = false;
-  $("error").textContent = message;
+function scrollConversation() {
+  const conversation = $("result");
+  if (conversation && typeof conversation.scrollTo === "function") {
+    conversation.scrollTo({ top: conversation.scrollHeight, behavior: "smooth" });
+  }
+}
+
+function addTurn(question) {
+  $("empty-state").hidden = true;
+  $("suggestions").hidden = true;
+  const turn = document.createElement("article");
+  turn.className = "conversation-turn";
+
+  const userRow = document.createElement("div");
+  userRow.className = "user-row";
+  const userBubble = document.createElement("p");
+  userBubble.className = "user-bubble";
+  userBubble.textContent = question;
+  userRow.appendChild(userBubble);
+  turn.appendChild(userRow);
+
+  const assistantRow = document.createElement("div");
+  assistantRow.className = "assistant-row";
+  const avatar = document.createElement("div");
+  avatar.className = "assistant-avatar";
+  avatar.setAttribute("aria-hidden", "true");
+  avatar.appendChild(makeBrandMark("brand-mark"));
+  assistantRow.appendChild(avatar);
+
+  const response = document.createElement("div");
+  response.className = "assistant-response";
+  const label = document.createElement("p");
+  label.className = "assistant-label";
+  label.textContent = "Knowledge assistant";
+  const body = document.createElement("div");
+  body.className = "assistant-body";
+  const thinking = document.createElement("div");
+  thinking.className = "thinking";
+  thinking.setAttribute("aria-label", "Thinking");
+  for (let i = 0; i < 3; i++) thinking.appendChild(document.createElement("span"));
+  response.append(label, body, thinking);
+  assistantRow.appendChild(response);
+  turn.appendChild(assistantRow);
+  $("messages").appendChild(turn);
+  scrollConversation();
+  return { turn, body, thinking };
+}
+
+function show(resp, target) {
+  target.replaceChildren();
+  const refused = resp.refused;
+  if (refused) {
+    const refusal = document.createElement("div");
+    refusal.className = "refusal";
+    refusal.textContent = texts.refusal + " " + reasonText(resp);
+    target.appendChild(refusal);
+  } else {
+    const answer = document.createElement("div");
+    answer.className = "answer";
+    renderAnswer(answer, resp.answer, citeMap(resp.citations || []));
+    target.appendChild(answer);
+
+    const citations = groupSources(resp.citations || []);
+    if (citations.length) {
+      const sources = document.createElement("section");
+      sources.className = "sources-block";
+      const heading = document.createElement("div");
+      heading.className = "sources-heading";
+      const title = document.createElement("h3");
+      title.textContent = "Sources";
+      const caption = document.createElement("span");
+      caption.className = "sources-caption";
+      caption.textContent = "From your Confluence workspace";
+      heading.append(title, caption);
+      sources.appendChild(heading);
+      const list = document.createElement("ol");
+      list.className = "source-list";
+      citations.forEach((g) => list.appendChild(sourceItem(g)));
+      sources.appendChild(list);
+      target.appendChild(sources);
+    }
+  }
+  const metaLine = document.createElement("p");
+  metaLine.className = "muted small";
+  metaLine.textContent = "request " + resp.request_id + (resp.model_id ? " · model " + resp.model_id : "");
+  target.appendChild(metaLine);
+  $("status").textContent = refused ? "No answer." : "Answer ready.";
+}
+
+function fail(message, target) {
+  if (!target) {
+    $("status").textContent = message;
+    return;
+  }
+  target.replaceChildren();
+  const error = document.createElement("p");
+  error.className = "turn-error";
+  error.setAttribute("role", "alert");
+  error.textContent = message;
+  target.appendChild(error);
+  $("status").textContent = "Could not get an answer.";
 }
 
 async function ask() {
   const question = $("q").value.trim();
   if (!question) { fail("Type a question first."); return; }
-  $("error").hidden = true;
   $("ask").disabled = true;
+  if (newChat) newChat.disabled = true;
   $("status").textContent = "Thinking...";
+  const turn = addTurn(question);
   try {
     const r = await fetch("/api/ask", {
       method: "POST", credentials: "omit", cache: "no-store",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ schema_version: 1, user_ref: "web", question: question }),
     });
-    if (!r.ok) { fail(friendlyError(r.status)); return; }
-    show(await r.json());
+    if (!r.ok) { fail(friendlyError(r.status), turn.body); return; }
+    show(await r.json(), turn.body);
+    turn.thinking.remove();
+    $("q").value = "";
+    if (charCount) charCount.textContent = "0 / 2000";
   } catch (e) {
-    fail("Could not reach the chat server. Is it still running?");
+    fail("Could not reach the chat server. Is it still running?", turn.body);
   } finally {
     $("ask").disabled = false;
-    if (!$("result").hidden) $("result").focus(); else $("status").textContent = "";
+    if (newChat) newChat.disabled = false;
+    turn.thinking.remove();
+    $("result").focus();
+    scrollConversation();
   }
 }
 
+const questionInput = $("q");
+const charCount = $("char-count");
+if (questionInput && charCount) {
+  const updateCount = () => { charCount.textContent = String(questionInput.value || "").length + " / 2000"; };
+  updateCount();
+  questionInput.addEventListener("input", () => {
+    updateCount();
+    if ($("error")) $("error").hidden = true;
+  });
+}
+const themeToggle = $("theme-toggle");
+const themeRoot = document.documentElement;
+if (themeToggle && themeRoot && themeRoot.dataset) {
+  const themeColor = document.querySelector('meta[name="theme-color"]');
+  const systemPrefersDark = typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const setTheme = (theme) => {
+    themeRoot.dataset.theme = theme;
+    const dark = theme === "dark";
+    themeToggle.setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
+    themeToggle.setAttribute("title", dark ? "Switch to light mode" : "Switch to dark mode");
+    themeToggle.setAttribute("aria-pressed", String(dark));
+    if (themeColor) themeColor.content = dark ? "#151a17" : "#f7f9f7";
+  };
+  setTheme(systemPrefersDark ? "dark" : "light");
+  themeToggle.addEventListener("click", () => setTheme(themeRoot.dataset.theme === "dark" ? "light" : "dark"));
+}
+if (typeof document.querySelectorAll === "function") {
+  document.querySelectorAll("[data-prompt]").forEach((button) => {
+    button.addEventListener("click", () => {
+      questionInput.value = button.getAttribute("data-prompt");
+      if (charCount) charCount.textContent = questionInput.value.length + " / 2000";
+      questionInput.focus();
+    });
+  });
+}
+const newChat = $("new-chat");
+if (newChat) {
+  newChat.addEventListener("click", () => {
+    $("messages").replaceChildren();
+    $("empty-state").hidden = false;
+    $("suggestions").hidden = false;
+    $("status").textContent = "";
+    questionInput.value = "";
+    if (charCount) charCount.textContent = "0 / 2000";
+    questionInput.focus();
+  });
+}
 $("form").addEventListener("submit", (e) => { e.preventDefault(); if (!$("ask").disabled) ask(); });
 $("q").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); $("form").requestSubmit(); }
