@@ -2,7 +2,7 @@ import re
 
 import pytest
 
-from rag_common.redact import patterns_fingerprint, redact, redact_section
+from rag_common.redact import has_marker, patterns_fingerprint, redact, redact_section
 
 # Values below are synthetic fakes, not real secrets, shaped to match each pattern.
 H = "deadbeef" * 5  # invented 40-hex
@@ -277,6 +277,20 @@ def test_the_word_password_alone_in_prose_is_left_alone():
     assert clean == text and found == []
 
 
+def test_username_is_redacted_when_it_belongs_to_a_nearby_password_record():
+    text = "Username\ndemo-user-company-example\nPassword (expires soon)\n[REDACTED:labelled-secret]"
+    clean, found = redact(text)
+    assert clean == "Username\n[REDACTED:credential-username]\nPassword (expires soon)\n[REDACTED:labelled-secret]"
+    assert "demo-user-company-example" not in clean
+    assert found == ["credential-username"]
+
+
+def test_username_without_a_nearby_password_field_is_left_alone():
+    text = "Username\ndemo-user-company-example\nRole\nReader"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
 def test_a_lone_long_hash_with_no_secret_label_nearby_is_left_alone():
     text = "commit abc123def456abc123def456abc123def456abcd fixed the build"
     clean, found = redact(text)
@@ -355,9 +369,10 @@ def test_password_alone_on_a_later_line_is_redacted():
     text = ("Repository Info\nUsername\n\ndemo-user-example-com\n\nPassword (expires 2/28/2099 11:59 PM)\n\n"
             "Xq7Lm2Rp9Tz4Kw8Vn3Bc6Hd1Fg5Js0Ya\n\nSave it securely")
     clean, found = redact(text)
-    assert clean == ("Repository Info\nUsername\n\ndemo-user-example-com\n\nPassword (expires 2/28/2099 11:59 PM)\n\n"
-                     "[REDACTED:labelled-secret]\n\nSave it securely")
-    assert found == ["labelled-secret"]
+    # the username is also paired with the nearby password FIELD, so it is redacted too (see A3).
+    assert clean == ("Repository Info\nUsername\n\n[REDACTED:credential-username]\n\n"
+                     "Password (expires 2/28/2099 11:59 PM)\n\n[REDACTED:labelled-secret]\n\nSave it securely")
+    assert found == ["credential-username", "labelled-secret"]
     assert redact(clean) == (clean, [])
 
 
@@ -378,3 +393,94 @@ def test_next_line_secret_ignores_prose_urls_and_short_or_plain_values(text):
 ])
 def test_next_line_secret_documented_gaps_stay_unredacted(text):
     assert redact(text) == (text, [])
+
+
+# --- credential-username: one test per validated layout (plan.md A3), plus false-positive guards
+# and idempotence. All fixture usernames/passwords below are invented, not real credentials.
+
+
+def test_credential_username_same_line_label_equals_value_pairs():
+    clean, found = redact("username=demo-user-example password=Xq7Lm2Rp9Tz4Kw8V")
+    assert clean == "username=[REDACTED:credential-username] password=[REDACTED:labelled-secret]"
+    assert found == ["credential-username", "labelled-secret"]
+    assert redact(clean) == (clean, [])
+
+
+def test_credential_username_password_field_before_username_field():
+    text = "Password: Xq7Lm2Rp9Tz4Kw8V\nUsername: demo-user-example\n"
+    clean, found = redact(text)
+    assert clean == "Password: [REDACTED:labelled-secret]\nUsername: [REDACTED:credential-username]\n"
+    assert found == ["credential-username", "labelled-secret"]
+    assert redact(clean) == (clean, [])
+
+
+def test_credential_username_label_blank_line_value_layout():
+    text = "Username\n\ndemo-user-example\n\nPassword (expires soon)\n\n"
+    clean, found = redact(text)
+    assert clean == "Username\n\n[REDACTED:credential-username]\n\nPassword (expires soon)\n\n"
+    assert found == ["credential-username"]
+    assert redact(clean) == (clean, [])
+
+
+def test_credential_username_table_layout():
+    table = "| Username | Password |\n| --- | --- |\n| demo-user-example | Xq7Lm2Rp9Tz4 |\n"
+    clean, found = redact(table)
+    assert clean == "| Username | Password |\n| --- | --- |\n| [REDACTED:credential-username] | [REDACTED:labelled-secret] |\n"
+    assert found == ["credential-username", "labelled-secret"]
+    assert redact(clean) == (clean, [])
+
+
+def test_credential_username_table_requires_both_a_user_and_password_column():
+    table = "| Username | Role |\n| --- | --- |\n| demo-user-example | Reader |\n"
+    assert redact(table) == (table, [])
+
+
+def test_credential_username_table_skips_empty_or_already_redacted_cells():
+    table = "| Username | Password |\n| --- | --- |\n|  | [REDACTED:labelled-secret] |\n"
+    assert redact(table) == (table, [])
+
+
+def test_credential_username_original_exact_match_layout():
+    text = "Username\n[REDACTED:credential-username]\nPassword [REDACTED:labelled-secret]"
+    assert redact(text) == (text, [])  # already redacted; nothing left to find
+
+
+@pytest.mark.parametrize("text", [
+    "Enter your username and password, then click Submit.",
+    "Use your SSO password.",
+    "Please update your account login details next week.",
+    "Contact us by email for support.",
+    "The username field accepts letters, digits and dashes.",
+])
+def test_credential_username_false_positive_guards(text):
+    assert redact(text) == (text, [])
+
+
+def test_credential_username_email_is_redacted_only_when_paired_with_a_password_field():
+    paired = "Email: demo-user@example.com\nPassword: Xq7Lm2Rp9Tz4Kw8V\n"
+    clean, found = redact(paired)
+    assert clean == "Email: [REDACTED:credential-username]\nPassword: [REDACTED:labelled-secret]\n"
+    assert found == ["credential-username", "labelled-secret"]
+    standalone = "Contact demo-user@example.com with questions."
+    assert redact(standalone) == (standalone, [])
+
+
+def test_credential_username_patterns_are_idempotent():
+    text = "username=demo-user-example password=Xq7Lm2Rp9Tz4Kw8V"
+    once, _ = redact(text)
+    twice, found_twice = redact(once)
+    assert once == twice and found_twice == []
+
+
+# --- has_marker: the one shared marker-check helper, used by chunk, retrieve and answer
+
+
+def test_has_marker_true_when_any_text_carries_a_redaction_marker():
+    assert has_marker("clean", "[REDACTED:credential-username]") is True
+    assert has_marker("[REDACTED:labelled-secret]") is True
+
+
+def test_has_marker_false_for_clean_text_and_handles_none_and_empty():
+    assert has_marker("clean", "also clean") is False
+    assert has_marker() is False
+    assert has_marker(None, "", "clean") is False

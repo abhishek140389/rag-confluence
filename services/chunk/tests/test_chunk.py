@@ -97,6 +97,56 @@ def test_page_with_no_sections_writes_empty_file_without_crashing(tmp_path):
     assert (tmp_path / "chunks" / "1.jsonl").read_text() == ""
 
 
+def test_marked_chunk_is_dropped_but_its_clean_sibling_from_the_same_page_is_kept(tmp_path):
+    write_page(tmp_path, sections=[
+        {"heading_path": ["T", "Safe"], "markdown": "safe sibling content"},
+        {"heading_path": ["T", "Credentials"],
+         "markdown": "Username\n[REDACTED:credential-username]\nPassword [REDACTED:labelled-secret]"},
+    ])
+    run(tmp_path)
+    chunks = read_chunks(tmp_path)
+    assert len(chunks) == 1
+    assert chunks[0]["text"] == "safe sibling content"
+    assert "credential-username" not in json.dumps(chunks)
+
+
+def test_chunk_ids_are_not_renumbered_after_a_marked_chunk_is_dropped(tmp_path):
+    write_page(tmp_path, sections=[
+        {"heading_path": ["T", "Safe1"], "markdown": "safe section one"},
+        {"heading_path": ["T", "Credentials"],
+         "markdown": "Username\n[REDACTED:credential-username]\nPassword [REDACTED:labelled-secret]"},
+        {"heading_path": ["T", "Safe2"], "markdown": "safe section two"},
+    ])
+    run(tmp_path)
+    ids = [c["chunk_id"] for c in read_chunks(tmp_path)]
+    assert ids == ["1:0:0", "1:2:0"]  # section_idx 1 (the dropped one) leaves a gap
+
+
+def test_title_level_marker_only_drops_the_chunks_carrying_it_not_the_whole_file(tmp_path):
+    write_page(tmp_path, sections=[{"heading_path": ["T"], "markdown": "safe content"}])
+    page_file = tmp_path / "parsed" / "1.json"
+    page = json.loads(page_file.read_text())
+    page_file.write_text(json.dumps({**page, "title": "[REDACTED:title]"}))
+    run(tmp_path)
+    chunks = read_chunks(tmp_path)
+    assert len(chunks) == 0  # every chunk inherits the page title, so every chunk carries the marker
+    assert (tmp_path / "chunks" / "1.jsonl").read_text() == ""
+
+
+def test_marked_attachment_chunk_is_dropped_but_the_pages_own_chunks_and_other_attachments_survive(tmp_path):
+    write_page(tmp_path, sections=[{"heading_path": ["T"], "markdown": "safe page text"}])
+    write_attachment(tmp_path, "att2", sections=[{"heading_path": ["notes.pdf"], "markdown": "safe attachment"}])
+    write_attachment(tmp_path, "att3", sections=[{"heading_path": ["secrets.pdf"],
+                                                  "markdown": "[REDACTED:labelled-secret]"}])
+    run(tmp_path)
+    chunks = read_chunks(tmp_path)
+    ids = [c["chunk_id"] for c in chunks]
+    assert "1:0:0" in ids and any(i.startswith("1:att2:") for i in ids)
+    assert not any(i.startswith("1:att3:") for i in ids)
+    assert "safe page text" in json.dumps(chunks) and "safe attachment" in json.dumps(chunks)
+    assert "labelled-secret" not in json.dumps(chunks)
+
+
 def test_edited_page_replaces_old_chunks(tmp_path):
     write_page(tmp_path, sections=[{"heading_path": ["T"], "markdown": LONG}], version=1)
     run(tmp_path, chunk_size=300, chunk_overlap=50)

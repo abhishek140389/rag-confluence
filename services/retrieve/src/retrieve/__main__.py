@@ -32,6 +32,7 @@ from rag_common import ValidationError, check, load_jsonl, write_atomic
 from rag_common.acl import (MAX_FUTURE_S, AclUnavailable, Principal, Snapshot, allowed_pages, load_snapshot,
                             page_version, parse_principal, principal_ref)
 from rag_common.http import Route, UpstreamError, serve
+from rag_common.redact import has_marker
 from rag_common.tracing import flush, safe_kv, traced, with_text
 from rag_store import (CONTENT_COLUMN, DEFAULT_DSN, ID_COLUMN, METADATA_JSON_COLUMN, TABLE,
                        TSV_COLUMN)
@@ -121,6 +122,11 @@ def keyword_query(question: str) -> str:
     return " | ".join(dict.fromkeys(words))
 
 
+def _doc_has_marker(d: Document) -> bool:
+    m = d.metadata
+    return has_marker(d.page_content, m.get("title", ""), m.get("url", ""), *(m.get("heading_path") or []))
+
+
 @traced(
     name="retrieve.rrf", run_type="chain",
     process_inputs=lambda i: safe_kv(list_sizes=[len(r) for r in i["rankings"]], k=i.get("k", RRF_K)),
@@ -162,8 +168,10 @@ def _vector_or_keyword_inputs(inputs: dict) -> dict:
 def _vector_or_keyword_outputs(outputs: list[Document] | None) -> dict:
     if outputs is None:  # the traced call raised
         return {}
+    # chunk_ids lists every candidate (search() does the real marker filtering downstream); the
+    # full-payload chunk_text omits a marked doc's own text so it never reaches LangSmith either way.
     return {**safe_kv(count=len(outputs), chunk_ids=[d.metadata["chunk_id"] for d in outputs]),
-            **with_text("full", chunk_text=[d.page_content for d in outputs])}
+            **with_text("full", chunk_text=[d.page_content for d in outputs if not _doc_has_marker(d)])}
 
 
 def _rerank_inputs(inputs: dict) -> dict:
@@ -190,7 +198,7 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
     acl = backends.acl
     view = acl.current()
     if not view.allowed:  # nothing readable: run no query at all
-        _log_check(acl, request_id, view, 0, 0)
+        _log_check(acl, request_id, view, 0, 0, 0)
         return []
     docs: dict[str, Document] = {}
 
@@ -205,6 +213,13 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
         rankings.append(branch(backends.vector))
     if mode != "vector":
         rankings.append(branch(backends.keyword))
+    redacted_ids = {cid for cid, d in docs.items() if _doc_has_marker(d)}
+    if redacted_ids:
+        # Drop only the marked chunk(s) before fusion or reranking. A clean sibling chunk from the
+        # same page is kept: retrieve already enforces the ACL on it, so hiding the whole page would
+        # protect nothing extra (see chunk/README.md).
+        rankings = [[cid for cid in ranking if cid not in redacted_ids] for ranking in rankings]
+        docs = {cid: d for cid, d in docs.items() if cid not in redacted_ids}
     ranked = rrf(rankings)
     if mode == "hybrid+rerank" and ranked:
         ranked = ranked[:fetch]
@@ -226,13 +241,14 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
             dropped_stale += 1
         else:
             kept.append((d, float(s)))
-    _log_check(acl, request_id, view, dropped_acl, dropped_stale)
+    _log_check(acl, request_id, view, dropped_acl, dropped_stale, len(redacted_ids))
     return kept[:top]
 
 
-def _log_check(acl: AclGuard, request_id: str, view: AclView, dropped_acl: int, dropped_stale: int) -> None:
-    log.info("retrieve.check request_id=%s principal_ref=%s snapshot_age_s=%.0f dropped_acl=%d dropped_stale=%d",
-             request_id, acl.ref, view.age_s, dropped_acl, dropped_stale)
+def _log_check(acl: AclGuard, request_id: str, view: AclView, dropped_acl: int, dropped_stale: int,
+               dropped_redacted: int) -> None:
+    log.info("retrieve.check request_id=%s principal_ref=%s snapshot_age_s=%.0f dropped_acl=%d dropped_stale=%d dropped_redacted=%d",
+             request_id, acl.ref, view.age_s, dropped_acl, dropped_stale, dropped_redacted)
 
 
 def retrieve(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP,
@@ -252,7 +268,9 @@ def hit_from(doc: Document, score: float) -> dict | None:
     response. Empty title falls back to heading_path[0] only when that is itself non-empty (chunking puts the
     page title first, attachments included); a blank first entry means the title is unknown, and falling back
     to a later heading would show a section name as the page title. Empty title with no such fallback, empty
-    url, or no text left after stripping the embedded heading prefix, drops the hit."""
+    url, or no text left after stripping the embedded heading prefix, drops the hit. A redaction marker is not
+    re-checked here: search() already drops every marked chunk before this is called (run/ask/serve all go
+    through search())."""
     m = doc.metadata
     heading = [h for h in (m.get("heading_path") or []) if _clean(h)]
     first = (m.get("heading_path") or [""])[0]

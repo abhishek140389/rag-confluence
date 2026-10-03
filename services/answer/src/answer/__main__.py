@@ -23,6 +23,7 @@ from pathlib import Path
 from answer.anchors import deep_link
 from rag_common import ValidationError, check, load_jsonl, write_atomic
 from rag_common.http import Route, UpstreamError, post_json, serve
+from rag_common.redact import has_marker
 from rag_common.tracing import flush, safe_kv, traced, with_text
 
 log = logging.getLogger("rag.answer")
@@ -84,6 +85,16 @@ def _block(n: int, hit: dict) -> str:
     head = " > ".join([hit["title"], *hit["heading_path"]])
     body = _FAKE_HEADER.sub(r"(\1)", hit["text"])
     return _CONTEXT_TAG.sub("[tag removed]", f"[{n}] {head} ({hit['url']})\n{body}")
+
+
+def _without_marked_hits(hits: list[dict]) -> tuple[list[dict], int]:
+    """Never send a marked hit to the model or cite it. A marker means ingest found sensitive
+    content in this chunk; retrieve should already have dropped it, but answer deploys
+    independently and must not assume that happened. A clean sibling hit from the same page is
+    kept: retrieve already enforces the ACL on it, so hiding the whole page protects nothing
+    extra (see chunk/README.md)."""
+    kept = [h for h in hits if not has_marker(h["text"], h["title"], h["url"], *h["heading_path"])]
+    return kept, len(hits) - len(kept)
 
 
 def build_prompt(question: str, hits: list[dict], budget_chars: int) -> tuple[str, str, list[dict]]:
@@ -180,7 +191,9 @@ def _answer_body(req: dict, deps: Deps, cfg: Config, rid: str, t0: float) -> tup
         msg = f"ANSWER_MIN_SCORE is set but retrieve runs mode {mode!r}; use hybrid+rerank or unset it"
         log.error("answer.misconfigured request_id=%s %s", rid, msg)  # the http layer logs only the exception type
         raise ValueError(msg)
+    hits, redacted_hits_dropped = _without_marked_hits(hits)
     meta = {"mode": mode, "hit_chunk_ids": [h["chunk_id"] for h in hits], "top_score": hits[0]["score"] if hits else None}
+    meta["redacted_hits_dropped"] = redacted_hits_dropped
     if not hits or (cfg.min_score is not None and hits[0]["score"] < cfg.min_score):
         resp = _refusal("weak_retrieval", rid, {"retrieve": ms_retrieve, "llm": 0, "total": _ms(t0)})
     else:
@@ -200,9 +213,10 @@ def _answer_body(req: dict, deps: Deps, cfg: Config, rid: str, t0: float) -> tup
         else:
             resp = {"schema_version": 1, "request_id": rid, "answer": text, "refused": False, "citations": cites,
                     "prompt_version": PROMPT_VERSION, "model_id": out["model_id"], "timings_ms": timings}
-    log.info("answer.done request_id=%s user_ref=%s refused=%s reason=%s top_score=%s cited_page_ids=%s ms_retrieve=%d ms_llm=%d ms_total=%d",
+    log.info("answer.done request_id=%s user_ref=%s refused=%s reason=%s top_score=%s redacted_hits_dropped=%d cited_page_ids=%s ms_retrieve=%d ms_llm=%d ms_total=%d",
              rid, req["user_ref"], resp["refused"], resp.get("refusal_reason"),
              f"{meta['top_score']:.4f}" if meta["top_score"] is not None else "-",
+             meta["redacted_hits_dropped"],
              ",".join(c["page_id"] for c in resp["citations"]), *(resp["timings_ms"][k] for k in ("retrieve", "llm", "total")))
     return resp, meta
 

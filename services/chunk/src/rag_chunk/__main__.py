@@ -10,6 +10,7 @@ from pathlib import Path
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from rag_common import check, prune, write_atomic
+from rag_common.redact import has_marker
 
 # ~1200 chars is ~300 tokens for English prose; bge-small reads at most 512 tokens (1600 chars overshot on 2 of 40 real chunks).
 # Token-exact length comes with the embed stage, which owns the tokenizer.
@@ -101,21 +102,31 @@ def run(
     live: set[str] = set()
     sizes: list[int] = []
     attachment_chunk_count = 0
+    redacted_chunks_dropped = 0
     for f in sorted(in_dir.glob("[0-9]*.json")):
         page = json.loads(f.read_text())
         check(page, "parsed_page.v1")
         if page["id"] != f.stem:  # output is named by id; a mismatch would strand stale chunks
             raise ValueError(f"{f.name} contains page id {page['id']}")
+        attachments = attachments_by_page.pop(page["id"], [])
         chunks = chunk_page(page, splitter)
-        for att in attachments_by_page.pop(page["id"], []):
+        for att in attachments:
             att_chunks = chunk_attachment(page, att, splitter)
             attachment_chunk_count += len(att_chunks)
             chunks += att_chunks  # page's own chunks first, then its attachments' chunks
+        kept = []
         for c in chunks:
+            if has_marker(c["text"], c["title"], c["url"], *c["heading_path"]):
+                # Drop only this chunk, chunk ids are not renumbered: a clean sibling chunk from the
+                # same page is still searchable (retrieve already enforces the ACL on it; hiding the
+                # whole page would protect nothing extra, see plan.md decision A3).
+                redacted_chunks_dropped += 1
+                continue
             check(c, "chunk.v1")
             sizes.append(len(c["text"]))
+            kept.append(c)
         name = f"{page['id']}.jsonl"
-        write_atomic(out_dir / name, "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
+        write_atomic(out_dir / name, "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in kept))
         live.add(name)
 
     # Attachments left over belong to a page that has no parsed file (deleted, or on a page
@@ -124,9 +135,9 @@ def run(
 
     removed = prune(out_dir, live, "*.jsonl")
     log.info(
-        "chunk chunks=%d pages=%d removed=%d avg_chars=%d max_chars=%d attachment_chunks=%d orphan_attachments=%d",
+        "chunk chunks=%d pages=%d removed=%d avg_chars=%d max_chars=%d attachment_chunks=%d orphan_attachments=%d redacted_chunks_dropped=%d",
         len(sizes), len(live), removed, sum(sizes) // max(len(sizes), 1), max(sizes, default=0),
-        attachment_chunk_count, orphan_attachments,
+        attachment_chunk_count, orphan_attachments, redacted_chunks_dropped,
     )
     return len(sizes), removed
 
