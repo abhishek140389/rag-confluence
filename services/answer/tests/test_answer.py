@@ -172,19 +172,18 @@ def test_redacted_result_is_refused_without_calling_the_model_or_exposing_a_cita
     assert f.llms == []
 
 
-def test_any_redacted_chunk_suppresses_all_retrieved_chunks_from_its_page():
+def test_marked_hit_is_dropped_but_its_clean_sibling_from_the_same_page_is_kept():
     sensitive = {**hit(1, text="Username\n[REDACTED:credential-username]\nPassword [REDACTED:labelled-secret]"),
-                 "page_id": "private-page", "title": "Credential runbook", "url": "https://private/page"}
-    sibling = {**hit(2, text="Unrelated notes"), "page_id": "private-page", "title": "Credential runbook",
+                 "page_id": "1001", "title": "Credential runbook", "url": "https://private/page"}
+    sibling = {**hit(2, text="Unrelated notes"), "page_id": "1001", "title": "Credential runbook",
                "url": "https://private/page"}
-    safe = {**hit(3, text="Safe process instructions"), "page_id": "safe-page", "title": "Safe runbook",
-            "url": "https://safe/page"}
-    f = Fake(hits=[sensitive, sibling, safe], reply="Follow the safe process [1].")
+    f = Fake(hits=[sensitive, sibling], reply="See the sibling notes [1].")
     r = go(f)
     sent = f.llms[0]["messages"][0]["content"]
-    assert "Credential runbook" not in sent and "https://private/page" not in sent
     assert "demo-user-company-example" not in sent and "[REDACTED:" not in sent
-    assert not r["refused"] and [c["page_id"] for c in r["citations"]] == ["safe-page"]
+    assert "Unrelated notes" in sent  # the clean sibling from the same page is still sent and citable
+    assert not r["refused"] and [c["page_id"] for c in r["citations"]] == ["1001"]
+    assert [c["chunk_id"] for c in r["citations"]] == ["c2"]  # cites the sibling, not the marked hit
 
 
 @pytest.mark.parametrize("field,value", [
@@ -192,10 +191,11 @@ def test_any_redacted_chunk_suppresses_all_retrieved_chunks_from_its_page():
     ("url", "https://example.invalid/[REDACTED:url]"),
     ("heading_path", ["[REDACTED:heading]"]),
 ])
-def test_redacted_marker_in_any_visible_source_field_suppresses_page(field, value):
+def test_redacted_marker_in_any_visible_source_field_drops_only_that_hit(field, value):
     marked = {**hit(1), field: value}
-    safe, count = A._without_redacted_pages([marked])
-    assert safe == [] and count == 1
+    safe = hit(2)
+    kept, count = A._without_marked_hits([marked, safe])
+    assert kept == [safe] and count == 1
 
 
 def test_prompt_file_has_sentinel_citation_injection_and_redaction_rules():
@@ -331,7 +331,7 @@ def test_done_log_line_has_numeric_top_score_or_dash(caplog):
         go(Fake(hits=[]))
     lines = [m for m in caplog.messages if m.startswith("answer.done")]
     assert "top_score=0.1235 " in lines[0] and "top_score=- " in lines[1]
-    assert "redacted_pages_suppressed=0" in lines[0]
+    assert "redacted_hits_dropped=0" in lines[0]
 
 
 def test_config_parsing():
@@ -347,7 +347,7 @@ def test_log_line_has_ids_and_timings_but_no_text(caplog):
         go(Fake(hits=[hit(1, text="SECRETCHUNK")], reply="SECRETANSWER [1]"), req={**REQ, "question": "SECRETQUESTION?"})
     line = next(m for m in caplog.messages if m.startswith("answer.done"))
     assert "request_id=r1" in line and "user_ref=u1" in line and "cited_page_ids=1001" in line and "ms_total=" in line
-    assert "redacted_pages_suppressed=0" in line
+    assert "redacted_hits_dropped=0" in line
     assert not any(s in caplog.text for s in ("SECRETCHUNK", "SECRETANSWER", "SECRETQUESTION"))
 
 
@@ -358,7 +358,7 @@ def test_payload_processors_ids_level_have_no_text(monkeypatch):
     ins, outs = A._answer_inputs({"req": {**REQ, "question": "SECRETQUESTION?"}}), A._answer_outputs(out)
     assert "SECRETQUESTION" not in json.dumps(ins) and "SECRETANSWER" not in json.dumps(outs) and "SECRETCHUNK" not in json.dumps(outs)
     assert outs["hit_chunk_ids"] == ["c1"] and outs["cited_page_ids"] == ["1001"] and outs["top_score"] == 0.9
-    assert outs["redacted_pages_suppressed"] == 0
+    assert outs["redacted_hits_dropped"] == 0
     monkeypatch.setenv("LANGSMITH_PAYLOAD", "questions")
     assert A._answer_inputs({"req": REQ})["question"] == REQ["question"]
     monkeypatch.setenv("LANGSMITH_PAYLOAD", "full")

@@ -12,8 +12,16 @@ l/1/I confusion (no header and no known prefix left to anchor on), and a cropped
 whose token contains "/", is under 16 chars, has no digit, or is itself wrapped onto the next
 line. Adding one of these is a one-line pattern if it turns up in real pages.
 
-Credential-pair usernames are redacted only when a username/login field is followed within a few
-lines by a password field. Ordinary usernames in non-credential contexts stay readable.
+Credential-pair usernames are redacted only when a labelled username/login/email/account FIELD
+(the label followed by `:`, `=`, `(` or end-of-line -- not just the bare word in prose) sits next
+to a labelled password FIELD, on the same line or within a few lines either direction, including
+the same layout spread across a markdown table's columns. An email address is redacted only when
+it is paired this way with a password field; a standalone email stays readable (see plan.md
+decision A1: "who do I contact" is a real question). Ordinary usernames in non-credential contexts,
+and prose that merely mentions "login" or "password" with no FIELD shape, stay readable.
+
+Known gap, not covered: a non-English field label (e.g. German "Benutzername"/"Passwort") is not
+recognized, so a credential pair labelled only in another language is not redacted.
 
 Known residual limit: private-key redaction is bounded and fast for realistic pages (checked at
 100KB with 100 stray BEGIN markers and no END, well within a real page). An adversarial page with
@@ -57,6 +65,15 @@ import json
 import re
 
 MARKER_GUARD = r"(?!\[REDACTED:)"  # never start (or extend) a match into an existing marker
+MARKER = "[REDACTED:"
+CREDENTIAL_TABLE_RULE_VERSION = 1  # bump whenever _redact_credential_tables' logic changes
+
+_USER_LABEL = r"(?:user(?:[ _-]?(?:name|id))?|login(?:[ _-]?(?:name|id))?|e-?mail(?:[ _-]?address)?|account(?:[ _-]?(?:name|id))?)"
+_PW_LABEL = r"(?:password|passwd|pwd|pass(?:code)?)"
+_LEAD = r"^[ \t>*+|-]*\**"  # line start, optional list/quote/bold/pipe markup
+_PW_FIELD = rf"\b{_PW_LABEL}\b\**[ \t]*(?:[:=(]|$)"  # a password FIELD: label then : = ( or end of line
+_SEP = r"\**(?:[ \t]*[:=][ \t]*(?:\n(?:[ \t]*\n){0,2}[ \t]*)?|[ \t]*\n(?:[ \t]*\n){0,2}[ \t]*)"
+_CRED_VALUE = rf"{MARKER_GUARD}(?!{_PW_LABEL}\b)[^\s\[\]|]{{2,128}}"
 
 # (kind, compiled pattern). Each pattern's captured group (if any) marks where the *value* starts;
 # everything up to there (the label and separator) is kept, only the value is replaced.
@@ -95,11 +112,17 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     # A username in a credential record is sensitive even when it does not look like a secret.
-    # Require a nearby password field to avoid redacting ordinary account names in instructions.
+    # Require a nearby password FIELD (label + : = ( or end-of-line, not just the bare word in
+    # prose) to avoid redacting ordinary account names or "username and password" instructions.
+    # Two alternatives for the same kind: username-field-first, and password-field-first.
     ("credential-username", re.compile(
-        r"(?i)(?:\b(?:username|user[ \t]+name|login)\b[ \t]*[:=]?[ \t]*(?:\r?\n[ \t]*)?)"
-        r"([^\r\n]{1,120}?)(?=(?:\r?\n[^\r\n]{0,120}){0,2}\r?\n[^\r\n]{0,80}"
-        r"\b(?:password|passwd|pwd)\b)"
+        rf"(?im){_LEAD}\b{_USER_LABEL}\b{_SEP}({_CRED_VALUE})"
+        rf"(?=[ \t]*$|[ \t]+(?:[,;|][ \t]*)?\**{_PW_FIELD})"
+        rf"(?=(?:[^\n]*\n){{0,4}}?[^\n]*?{_PW_FIELD})"
+    )),
+    ("credential-username", re.compile(
+        rf"(?im){_LEAD}{_PW_FIELD}(?:[^\n]*?[ \t]\**|[^\n]*\n(?:[^\n]*\n){{0,3}}?{_LEAD})"
+        rf"\b{_USER_LABEL}\b{_SEP}({_CRED_VALUE})(?=[ \t]*$)"
     )),
     # Label on one line, value alone on a later line (a UI dialog read by OCR: "Password (expires ...)", blank,
     # value). Value must be 20-200 chars, contain lower+upper+digit, have no space, "/" or ":", and fill its line.
@@ -122,10 +145,64 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     )),
 ]
 
+_TABLE_SEP_CELL = re.compile(r"^:?-{1,}:?$")
+
+
+def _split_row(line: str) -> list[str]:
+    """A markdown table row -> its cell contents, leading/trailing '|' dropped."""
+    return line.strip().strip("|").split("|")
+
+
+def _header_label(cell: str) -> str:
+    return cell.strip().strip("*").strip().lower()
+
+
+def _redact_credential_tables(text: str) -> tuple[str, list[str]]:
+    """A markdown table whose header has both a username-shaped and a password-shaped column ->
+    the same table with those two cells' content replaced per body row. A regex can't map table
+    columns, so this parses row structure directly; it is run before the line-oriented patterns
+    below, since by the time a table is flattened to prose those patterns can no longer tell which
+    cell was which column."""
+    lines = text.split("\n")
+    found: list[str] = []
+    i = 0
+    while i < len(lines) - 1:
+        header, sep = lines[i], lines[i + 1]
+        if not (header.lstrip().startswith("|") and sep.lstrip().startswith("|")):
+            i += 1
+            continue
+        header_cells, sep_cells = _split_row(header), _split_row(sep)
+        if len(sep_cells) != len(header_cells) or not all(_TABLE_SEP_CELL.fullmatch(c.strip()) for c in sep_cells):
+            i += 1
+            continue
+        user_col = pw_col = None
+        for idx, cell in enumerate(header_cells):
+            label = _header_label(cell)
+            if re.fullmatch(_USER_LABEL, label, re.I):
+                user_col = idx
+            elif re.fullmatch(_PW_LABEL, label, re.I):
+                pw_col = idx
+        if user_col is None or pw_col is None:
+            i += 1
+            continue
+        j = i + 2
+        while j < len(lines) and lines[j].lstrip().startswith("|"):
+            cells = _split_row(lines[j])
+            if len(cells) == len(header_cells):
+                for col, kind in ((user_col, "credential-username"), (pw_col, "labelled-secret")):
+                    value = cells[col].strip()
+                    if value and not value.startswith(MARKER):
+                        cells[col] = f" [REDACTED:{kind}] "
+                        found.append(kind)
+                lines[j] = "|" + "|".join(cells) + "|"
+            j += 1
+        i = j
+    return "\n".join(lines), found
+
 
 def redact(text: str) -> tuple[str, list[str]]:
     """-> (clean_text, [kind, ...]) in the order matches were found."""
-    found: list[str] = []
+    text, found = _redact_credential_tables(text)
 
     def clean(kind: str, pattern: re.Pattern, s: str) -> str:
         def sub(m: re.Match) -> str:
@@ -139,6 +216,11 @@ def redact(text: str) -> tuple[str, list[str]]:
     for kind, pattern in _PATTERNS:
         text = clean(kind, pattern, text)
     return text, found
+
+
+def has_marker(*texts: str | None) -> bool:
+    """True if any text carries a redaction marker. Exact case: only redact() writes markers."""
+    return any(text and MARKER in text for text in texts)
 
 
 def redact_section(section: dict) -> tuple[dict, list[str]]:
@@ -159,4 +241,4 @@ def patterns_fingerprint() -> str:
     pattern is added, removed or edited, so a cache keyed on this fingerprint is invalidated the
     moment redaction rules change (see extract's cache in decision 12 of the attachment brief)."""
     table = [(kind, pattern.pattern, pattern.flags) for kind, pattern in _PATTERNS]
-    return hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([table, CREDENTIAL_TABLE_RULE_VERSION], sort_keys=True).encode()).hexdigest()
