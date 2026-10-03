@@ -179,8 +179,10 @@ def _vector_or_keyword_outputs(outputs: list[Document] | None) -> dict:
     if outputs is None:  # the traced call raised
         return {}
     visible = _without_redacted_pages(outputs)
-    return {**safe_kv(count=len(visible), chunk_ids=[d.metadata["chunk_id"] for d in visible]),
-            **with_text("full", chunk_text=[d.page_content for d in visible])}
+    # Branch traces happen before hybrid results are combined, so a clean sibling can be
+    # traced before another branch reveals a redaction marker for the same page. Keep these
+    # traces to identifiers only; the combined search trace applies page suppression.
+    return safe_kv(count=len(visible), chunk_ids=[d.metadata["chunk_id"] for d in visible])
 
 
 def _rerank_inputs(inputs: dict) -> dict:

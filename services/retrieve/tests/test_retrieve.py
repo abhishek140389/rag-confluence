@@ -271,7 +271,7 @@ def test_full_trace_omits_redacted_pages_and_their_sibling_chunks(monkeypatch):
     monkeypatch.setenv("LANGSMITH_PAYLOAD", "full")
     marked = doc("1:0:0", "[REDACTED:page-content]")
     sibling = doc("1:0:1", "sibling from the marked page")
-    assert _vector_or_keyword_outputs([marked, sibling]) == {"count": 0, "chunk_ids": [], "chunk_text": []}
+    assert _vector_or_keyword_outputs([marked, sibling]) == {"count": 0, "chunk_ids": []}
     assert _search_outputs([(marked, 0.9), (sibling, 0.8)]) == {"chunk_ids": [], "scores": [], "chunk_text": []}
 
 
@@ -294,13 +294,14 @@ def test_search_outputs_include_chunk_text_only_at_the_full_payload_level(monkey
     assert got["chunk_text"] == ["the actual chunk text"]
 
 
-def test_vector_or_keyword_outputs_include_chunk_text_only_at_the_full_payload_level(monkeypatch):
+def test_vector_or_keyword_outputs_never_include_chunk_text(monkeypatch):
     docs = [doc("1:0:0", text="chunk body text here")]
     monkeypatch.delenv("LANGSMITH_PAYLOAD", raising=False)
     assert "chunk_text" not in _vector_or_keyword_outputs(docs)
     monkeypatch.setenv("LANGSMITH_PAYLOAD", "full")
     got = _vector_or_keyword_outputs(docs)
-    assert got["chunk_text"] == ["chunk body text here"]
+    assert got == {"count": 1, "chunk_ids": ["1:0:0"]}
+    assert "chunk body text here" not in str(got)
 
 
 # --- process_outputs must fail closed (return {}), not crash, when the traced call itself raised:
