@@ -12,6 +12,9 @@ l/1/I confusion (no header and no known prefix left to anchor on), and a cropped
 whose token contains "/", is under 16 chars, has no digit, or is itself wrapped onto the next
 line. Adding one of these is a one-line pattern if it turns up in real pages.
 
+Credential-pair usernames are redacted only when a username/login field is followed within a few
+lines by a password field. Ordinary usernames in non-credential contexts stay readable.
+
 Known residual limit: private-key redaction is bounded and fast for realistic pages (checked at
 100KB with 100 stray BEGIN markers and no END, well within a real page). An adversarial page with
 many thousands of BEGIN lines and no END is still slow, since Python's backtracking engine retries
@@ -91,6 +94,13 @@ _PATTERNS: list[tuple[str, re.Pattern]] = [
     ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    # A username in a credential record is sensitive even when it does not look like a secret.
+    # Require a nearby password field to avoid redacting ordinary account names in instructions.
+    ("credential-username", re.compile(
+        r"(?i)(?:\b(?:username|user[ \t]+name|login)\b[ \t]*[:=]?[ \t]*(?:\r?\n[ \t]*)?)"
+        r"([^\r\n]{1,120}?)(?=(?:\r?\n[^\r\n]{0,120}){0,2}\r?\n[^\r\n]{0,80}"
+        r"\b(?:password|passwd|pwd)\b)"
+    )),
     # Label on one line, value alone on a later line (a UI dialog read by OCR: "Password (expires ...)", blank,
     # value). Value must be 20-200 chars, contain lower+upper+digit, have no space, "/" or ":", and fill its line.
     ("labelled-secret", re.compile(
@@ -120,8 +130,9 @@ def redact(text: str) -> tuple[str, list[str]]:
     def clean(kind: str, pattern: re.Pattern, s: str) -> str:
         def sub(m: re.Match) -> str:
             found.append(kind)
-            if m.groups():  # labelled-secret: keep "label = " or "label: ", replace only the value
-                return m.group(0)[: m.start(1) - m.start(0)] + f"[REDACTED:{kind}]"
+            if m.groups():  # Keep the field label and surrounding text, replacing only the captured value.
+                start, end = m.start(1) - m.start(0), m.end(1) - m.start(0)
+                return m.group(0)[:start] + f"[REDACTED:{kind}]" + m.group(0)[end:]
             return f"[REDACTED:{kind}]"
         return pattern.sub(sub, s)
 

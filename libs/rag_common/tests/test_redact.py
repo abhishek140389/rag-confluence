@@ -277,6 +277,20 @@ def test_the_word_password_alone_in_prose_is_left_alone():
     assert clean == text and found == []
 
 
+def test_username_is_redacted_when_it_belongs_to_a_nearby_password_record():
+    text = "Username\ndemo-user-company-example\nPassword (expires soon)\n[REDACTED:labelled-secret]"
+    clean, found = redact(text)
+    assert clean == "Username\n[REDACTED:credential-username]\nPassword (expires soon)\n[REDACTED:labelled-secret]"
+    assert "demo-user-company-example" not in clean
+    assert found == ["credential-username"]
+
+
+def test_username_without_a_nearby_password_field_is_left_alone():
+    text = "Username\ndemo-user-company-example\nRole\nReader"
+    clean, found = redact(text)
+    assert clean == text and found == []
+
+
 def test_a_lone_long_hash_with_no_secret_label_nearby_is_left_alone():
     text = "commit abc123def456abc123def456abc123def456abcd fixed the build"
     clean, found = redact(text)
