@@ -97,6 +97,44 @@ def test_page_with_no_sections_writes_empty_file_without_crashing(tmp_path):
     assert (tmp_path / "chunks" / "1.jsonl").read_text() == ""
 
 
+def test_page_with_redacted_section_replaces_all_page_chunks_with_one_sentinel(tmp_path):
+    write_page(tmp_path, sections=[
+        {"heading_path": ["T", "Safe"], "markdown": "safe sibling content"},
+        {"heading_path": ["T", "Credentials"],
+         "markdown": "Username\n[REDACTED:credential-username]\nPassword [REDACTED:labelled-secret]"},
+    ])
+    run(tmp_path)
+    chunks = read_chunks(tmp_path)
+    assert len(chunks) == 1
+    assert chunks[0]["chunk_id"] == "1:0:0"
+    assert chunks[0]["text"] == "[REDACTED:page-content]"
+    assert chunks[0]["heading_path"] == ["T"]
+    assert "safe sibling content" not in json.dumps(chunks)
+    assert "credential-username" not in json.dumps(chunks)
+
+
+def test_redaction_in_page_title_suppresses_even_a_page_with_no_sections(tmp_path):
+    write_page(tmp_path, sections=[])
+    page_file = tmp_path / "parsed" / "1.json"
+    page = json.loads(page_file.read_text())
+    page_file.write_text(json.dumps({**page, "title": "[REDACTED:title]"}))
+    run(tmp_path)
+    chunks = read_chunks(tmp_path)
+    assert len(chunks) == 1 and chunks[0]["chunk_id"] == "1:0:0"
+    assert chunks[0]["text"] == "[REDACTED:page-content]"
+
+
+def test_redacted_attachment_suppresses_page_and_all_other_attachments(tmp_path):
+    write_page(tmp_path, sections=[{"heading_path": ["T"], "markdown": "safe page text"}])
+    write_attachment(tmp_path, "att2", sections=[{"heading_path": ["notes.pdf"], "markdown": "safe attachment"}])
+    write_attachment(tmp_path, "att3", sections=[{"heading_path": ["secrets.pdf"],
+                                                  "markdown": "[REDACTED:labelled-secret]"}])
+    run(tmp_path)
+    chunks = read_chunks(tmp_path)
+    assert len(chunks) == 1 and chunks[0]["text"] == "[REDACTED:page-content]"
+    assert all("safe page text" not in json.dumps(c) and "safe attachment" not in json.dumps(c) for c in chunks)
+
+
 def test_edited_page_replaces_old_chunks(tmp_path):
     write_page(tmp_path, sections=[{"heading_path": ["T"], "markdown": LONG}], version=1)
     run(tmp_path, chunk_size=300, chunk_overlap=50)

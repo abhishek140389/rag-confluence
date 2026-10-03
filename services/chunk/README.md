@@ -1,4 +1,6 @@
 # chunk
+
+If a page title, URL, section heading/body, or any extracted attachment section contains a `[REDACTED:...]` marker, chunk writes one stable marker-only sentinel for the page and omits every page and attachment chunk. This prevents clean sibling chunks from making a credential-bearing page searchable or citeable. Answer also rejects marker-bearing hits as a defense for existing indexes. After deploying a redaction rule change, re-run parse, chunk, and embed on existing data so the username is redacted and the page's old vector rows are replaced.
 `data/parsed/*.json` + `data/extracted/att*.json` -> `data/chunks/<page_id>.jsonl`, one chunk per line (contract `contracts/chunk.v1.schema.json`).
 
 Splits each heading section on its own with LangChain `RecursiveCharacterTextSplitter` (paragraph, then line, then word), so a chunk never crosses a heading.

@@ -18,6 +18,42 @@ CHUNK_OVERLAP = 150
 META = ("title", "space_id", "version", "url")
 
 log = logging.getLogger("chunk")
+_REDACTED = "[REDACTED:"
+
+
+def _sections_contain_redaction(sections: list[dict]) -> bool:
+    return any(
+        _REDACTED in value
+        for section in sections
+        for value in [*section["heading_path"], section["markdown"]]
+    )
+
+
+def _page_has_redaction(page: dict, attachments: list[dict]) -> bool:
+    if _REDACTED in page["title"] or _REDACTED in page["url"]:
+        return True
+    return _sections_contain_redaction(page["sections"]) or any(
+        _REDACTED in attachment["title"] or _sections_contain_redaction(attachment["sections"])
+        for attachment in attachments
+    )
+
+
+def _redaction_sentinel(page: dict) -> dict:
+    """Replace a page containing any redacted field with one non-content search record.
+
+    The stable first chunk id causes embed to replace this page's previous vectors and delete its
+    stale chunks. Answer suppresses the marker-bearing sentinel before prompts or citations.
+    """
+    return {
+        "schema_version": 1,
+        "chunk_id": f"{page['id']}:0:0",
+        "page_id": page["id"],
+        **{k: page[k] for k in META},
+        "heading_path": [page["title"] or "[REDACTED:page-content]"],
+        "section_idx": 0,
+        "chunk_idx": 0,
+        "text": "[REDACTED:page-content]",
+    }
 
 
 def _split_sections(
@@ -101,16 +137,24 @@ def run(
     live: set[str] = set()
     sizes: list[int] = []
     attachment_chunk_count = 0
+    redacted_pages_suppressed = 0
     for f in sorted(in_dir.glob("[0-9]*.json")):
         page = json.loads(f.read_text())
         check(page, "parsed_page.v1")
         if page["id"] != f.stem:  # output is named by id; a mismatch would strand stale chunks
             raise ValueError(f"{f.name} contains page id {page['id']}")
-        chunks = chunk_page(page, splitter)
-        for att in attachments_by_page.pop(page["id"], []):
-            att_chunks = chunk_attachment(page, att, splitter)
-            attachment_chunk_count += len(att_chunks)
-            chunks += att_chunks  # page's own chunks first, then its attachments' chunks
+        attachments = attachments_by_page.pop(page["id"], [])
+        if _page_has_redaction(page, attachments):
+            # No section from this page may remain searchable: otherwise a clean sibling chunk
+            # could identify a page whose other section contains redacted credentials.
+            chunks = [_redaction_sentinel(page)]
+            redacted_pages_suppressed += 1
+        else:
+            chunks = chunk_page(page, splitter)
+            for att in attachments:
+                att_chunks = chunk_attachment(page, att, splitter)
+                attachment_chunk_count += len(att_chunks)
+                chunks += att_chunks  # page's own chunks first, then its attachments' chunks
         for c in chunks:
             check(c, "chunk.v1")
             sizes.append(len(c["text"]))
@@ -124,9 +168,9 @@ def run(
 
     removed = prune(out_dir, live, "*.jsonl")
     log.info(
-        "chunk chunks=%d pages=%d removed=%d avg_chars=%d max_chars=%d attachment_chunks=%d orphan_attachments=%d",
+        "chunk chunks=%d pages=%d removed=%d avg_chars=%d max_chars=%d attachment_chunks=%d orphan_attachments=%d redacted_pages_suppressed=%d",
         len(sizes), len(live), removed, sum(sizes) // max(len(sizes), 1), max(sizes, default=0),
-        attachment_chunk_count, orphan_attachments,
+        attachment_chunk_count, orphan_attachments, redacted_pages_suppressed,
     )
     return len(sizes), removed
 
