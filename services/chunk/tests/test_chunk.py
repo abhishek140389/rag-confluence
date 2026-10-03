@@ -108,7 +108,8 @@ def test_page_with_redacted_section_replaces_all_page_chunks_with_one_sentinel(t
     assert len(chunks) == 1
     assert chunks[0]["chunk_id"] == "1:0:0"
     assert chunks[0]["text"] == "[REDACTED:page-content]"
-    assert chunks[0]["heading_path"] == ["T"]
+    assert chunks[0]["title"] == chunks[0]["url"] == ""
+    assert chunks[0]["heading_path"] == ["[REDACTED:page-content]"]
     assert "safe sibling content" not in json.dumps(chunks)
     assert "credential-username" not in json.dumps(chunks)
 
@@ -122,6 +123,7 @@ def test_redaction_in_page_title_suppresses_even_a_page_with_no_sections(tmp_pat
     chunks = read_chunks(tmp_path)
     assert len(chunks) == 1 and chunks[0]["chunk_id"] == "1:0:0"
     assert chunks[0]["text"] == "[REDACTED:page-content]"
+    assert chunks[0]["title"] == chunks[0]["url"] == ""
 
 
 def test_redacted_attachment_suppresses_page_and_all_other_attachments(tmp_path):

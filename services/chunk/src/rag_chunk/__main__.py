@@ -49,7 +49,10 @@ def _redaction_sentinel(page: dict) -> dict:
         "chunk_id": f"{page['id']}:0:0",
         "page_id": page["id"],
         **{k: page[k] for k in META},
-        "heading_path": [page["title"] or "[REDACTED:page-content]"],
+        # Never retain source-identifying fields on the suppression record.
+        "title": "",
+        "url": "",
+        "heading_path": ["[REDACTED:page-content]"],
         "section_idx": 0,
         "chunk_idx": 0,
         "text": "[REDACTED:page-content]",

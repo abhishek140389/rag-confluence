@@ -267,6 +267,14 @@ def test_vector_or_keyword_inputs_and_outputs_never_include_chunk_text():
     assert "chunk body text here" not in str(got)
 
 
+def test_full_trace_omits_redacted_pages_and_their_sibling_chunks(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_PAYLOAD", "full")
+    marked = doc("1:0:0", "[REDACTED:page-content]")
+    sibling = doc("1:0:1", "sibling from the marked page")
+    assert _vector_or_keyword_outputs([marked, sibling]) == {"count": 0, "chunk_ids": [], "chunk_text": []}
+    assert _search_outputs([(marked, 0.9), (sibling, 0.8)]) == {"chunk_ids": [], "scores": [], "chunk_text": []}
+
+
 def test_rerank_inputs_and_outputs_never_include_chunk_text():
     docs = [doc("1:0:0", text="body one"), doc("2:0:0", text="body two")]
     got = _rerank_inputs({"question": "q", "docs": docs})
@@ -390,6 +398,47 @@ def test_empty_title_falls_back_to_page_title_and_empty_url_skips_the_hit_not_th
 
 def test_hit_with_only_the_heading_prefix_as_text_is_skipped():
     assert hit_from(doc("1:0:0", "T > H\n\n"), 1.0) is None
+    assert hit_from(doc("1:0:0", "[REDACTED:page-content]"), 1.0) is None
+
+
+def test_redaction_sentinel_is_not_returned_with_source_metadata():
+    b, _ = backends(vector=["1:0:0", "1:0:1", "2:0:0"])
+    real = b.vector
+
+    def patched(q, k, allowed):
+        ds = real(q, k, allowed)
+        ds[0].page_content = "[REDACTED:page-content]"
+        ds[0].metadata["title"] = ""
+        ds[0].metadata["url"] = ""
+        ds[0].metadata["heading_path"] = ["[REDACTED:page-content]"]
+        ds[1].page_content = "clean sibling"
+        ds[2].metadata["title"] = "Safe page"
+        ds[2].metadata["url"] = "https://safe/page"
+        ds[2].metadata["heading_path"] = ["Safe page"]
+        return ds
+
+    b.vector = patched
+    status, out = search_call(b, "vector")
+    assert status == 200
+    assert [h["page_id"] for h in out["hits"]] == ["2"]
+    assert "T" not in json.dumps(out) and "https://x/1" not in json.dumps(out)
+
+
+def test_redaction_marker_drops_entire_page_before_rerank_and_top_cut(caplog):
+    b, calls = backends(vector=["1:0:0", "1:0:1", "2:0:0"], rerank=lambda docs: [1.0] * len(docs))
+    real = b.vector
+
+    def patched(q, k, allowed):
+        ds = real(q, k, allowed)
+        ds[0].page_content = "[REDACTED:page-content]"
+        return ds
+
+    b.vector = patched
+    with caplog.at_level(logging.INFO, logger="retrieve"):
+        got = retrieve("q", b, "hybrid+rerank", top=1)
+    assert ids(got) == ["2:0:0"]
+    assert calls["rerank"][0] == ["2:0:0"]
+    assert "dropped_redacted=2" in caplog.text
 
 
 def test_top_is_honoured_defaults_to_5_and_bad_requests_are_400():

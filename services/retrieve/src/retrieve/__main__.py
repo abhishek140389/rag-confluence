@@ -43,6 +43,7 @@ RRF_K = 60  # the usual constant: dampens how much rank 1 beats rank 2
 RERANK_MODEL = "BAAI/bge-reranker-base"
 MAX_WORD = 64  # longer "words" are hashes or junk, and Postgres refuses words over 2047 characters
 log = logging.getLogger("retrieve")
+_REDACTED = re.compile(r"\[REDACTED:", re.I)
 SERVE_TOP = 5  # /search default when the request has no `top`
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "  # bge's recommended query instruction
 
@@ -121,6 +122,18 @@ def keyword_query(question: str) -> str:
     return " | ".join(dict.fromkeys(words))
 
 
+def _has_redaction(doc: Document) -> bool:
+    m = doc.metadata
+    return bool(_REDACTED.search(doc.page_content) or any(
+        _REDACTED.search(value) for value in [m.get("title", ""), m.get("url", ""), *(m.get("heading_path") or [])]
+    ))
+
+
+def _without_redacted_pages(docs: list[Document]) -> list[Document]:
+    redacted_pages = {str(d.metadata["page_id"]) for d in docs if _has_redaction(d)}
+    return [d for d in docs if str(d.metadata["page_id"]) not in redacted_pages]
+
+
 @traced(
     name="retrieve.rrf", run_type="chain",
     process_inputs=lambda i: safe_kv(list_sizes=[len(r) for r in i["rankings"]], k=i.get("k", RRF_K)),
@@ -150,8 +163,11 @@ def _search_inputs(inputs: dict) -> dict:
 def _search_outputs(outputs: list[tuple[Document, float]] | None) -> dict:
     if outputs is None:  # the traced call raised: langsmith calls process_outputs with None
         return {}
-    return {**safe_kv(chunk_ids=[d.metadata["chunk_id"] for d, _ in outputs], scores=[s for _, s in outputs]),
-            **with_text("full", chunk_text=[d.page_content for d, _ in outputs])}
+    visible_docs = _without_redacted_pages([d for d, _ in outputs])
+    visible_ids = {d.metadata["chunk_id"] for d in visible_docs}
+    visible = [(d, s) for d, s in outputs if d.metadata["chunk_id"] in visible_ids]
+    return {**safe_kv(chunk_ids=[d.metadata["chunk_id"] for d, _ in visible], scores=[s for _, s in visible]),
+            **with_text("full", chunk_text=[d.page_content for d, _ in visible])}
 
 
 def _vector_or_keyword_inputs(inputs: dict) -> dict:
@@ -162,8 +178,9 @@ def _vector_or_keyword_inputs(inputs: dict) -> dict:
 def _vector_or_keyword_outputs(outputs: list[Document] | None) -> dict:
     if outputs is None:  # the traced call raised
         return {}
-    return {**safe_kv(count=len(outputs), chunk_ids=[d.metadata["chunk_id"] for d in outputs]),
-            **with_text("full", chunk_text=[d.page_content for d in outputs])}
+    visible = _without_redacted_pages(outputs)
+    return {**safe_kv(count=len(visible), chunk_ids=[d.metadata["chunk_id"] for d in visible]),
+            **with_text("full", chunk_text=[d.page_content for d in visible])}
 
 
 def _rerank_inputs(inputs: dict) -> dict:
@@ -190,7 +207,7 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
     acl = backends.acl
     view = acl.current()
     if not view.allowed:  # nothing readable: run no query at all
-        _log_check(acl, request_id, view, 0, 0)
+        _log_check(acl, request_id, view, 0, 0, 0)
         return []
     docs: dict[str, Document] = {}
 
@@ -205,6 +222,13 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
         rankings.append(branch(backends.vector))
     if mode != "vector":
         rankings.append(branch(backends.keyword))
+    redacted_pages = {str(d.metadata["page_id"]) for d in docs.values() if _has_redaction(d)}
+    redacted_ids = {cid for cid, d in docs.items() if str(d.metadata["page_id"]) in redacted_pages}
+    if redacted_ids:
+        # Remove every retrieved chunk for an affected page before fusion or reranking. A clean
+        # sibling must not cite the page even when its redacted chunk has a different rank.
+        rankings = [[cid for cid in ranking if cid not in redacted_ids] for ranking in rankings]
+        docs = {cid: d for cid, d in docs.items() if cid not in redacted_ids}
     ranked = rrf(rankings)
     if mode == "hybrid+rerank" and ranked:
         ranked = ranked[:fetch]
@@ -226,13 +250,14 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
             dropped_stale += 1
         else:
             kept.append((d, float(s)))
-    _log_check(acl, request_id, view, dropped_acl, dropped_stale)
+    _log_check(acl, request_id, view, dropped_acl, dropped_stale, len(redacted_ids))
     return kept[:top]
 
 
-def _log_check(acl: AclGuard, request_id: str, view: AclView, dropped_acl: int, dropped_stale: int) -> None:
-    log.info("retrieve.check request_id=%s principal_ref=%s snapshot_age_s=%.0f dropped_acl=%d dropped_stale=%d",
-             request_id, acl.ref, view.age_s, dropped_acl, dropped_stale)
+def _log_check(acl: AclGuard, request_id: str, view: AclView, dropped_acl: int, dropped_stale: int,
+               dropped_redacted: int) -> None:
+    log.info("retrieve.check request_id=%s principal_ref=%s snapshot_age_s=%.0f dropped_acl=%d dropped_stale=%d dropped_redacted=%d",
+             request_id, acl.ref, view.age_s, dropped_acl, dropped_stale, dropped_redacted)
 
 
 def retrieve(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, top: int = TOP,
@@ -251,9 +276,14 @@ def hit_from(doc: Document, score: float) -> dict | None:
     chunk.v1 allows empty title/url, search_response.v1 does not, so one such chunk must not fail the whole
     response. Empty title falls back to heading_path[0] only when that is itself non-empty (chunking puts the
     page title first, attachments included); a blank first entry means the title is unknown, and falling back
-    to a later heading would show a section name as the page title. Empty title with no such fallback, empty
-    url, or no text left after stripping the embedded heading prefix, drops the hit."""
+    to a later heading would show a section name as the page title. Any redaction marker also drops the hit so
+    the source page's title and URL cannot escape through the retrieval API. Empty title with no such fallback,
+    empty url, or no text left after stripping the embedded heading prefix, drops the hit."""
     m = doc.metadata
+    if _REDACTED.search(doc.page_content) or any(
+        _REDACTED.search(value) for value in [m.get("title", ""), m.get("url", ""), *(m.get("heading_path") or [])]
+    ):
+        return None
     heading = [h for h in (m.get("heading_path") or []) if _clean(h)]
     first = (m.get("heading_path") or [""])[0]
     title = _clean(m.get("title")) or _clean(first)
