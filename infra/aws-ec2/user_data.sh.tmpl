@@ -1,0 +1,61 @@
+#!/bin/bash
+# Cloud-init, runs once at first boot as root. Installs Docker and registers a systemd unit so
+# `docker compose up -d --build` runs again on every reboot -- it does NOT clone the repo or start the
+# stack itself. Both need real secrets (a way to read this PRIVATE repo, and the .env file with the
+# Confluence token / AWS region / model id), neither of which this script has or should ever embed:
+# anything written here is readable from the instance's own IMDS by every container on the box, and
+# lands in terraform.tfstate. See README.md "First boot" for the two manual steps this defers.
+set -euo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+usermod -aG docker ec2-user
+
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL --create-dirs "https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-$(uname -m)" \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+# t4g.small has 2GB RAM and no swap by default; retrieve (torch + bge-small) and refresh's embed child
+# can run at the same time. A 2GB swapfile is cheap insurance against an OOM-kill under that overlap,
+# not a substitute for sizing the instance correctly -- see README's instance_type note.
+fallocate -l 2G /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+
+# Log rotation: Docker's default json-file driver has no size cap, so a long-running box fills its
+# disk from logs alone, independent of the image-size issue in README's known gaps.
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{"log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
+JSON
+systemctl restart docker
+
+install -d -o ec2-user -g ec2-user /opt/rag-confluence
+
+cat > /etc/systemd/system/rag-confluence.service <<'UNIT'
+[Unit]
+Description=rag-confluence stack (pgvector + retrieve/llm/answer/chat/refresh)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/rag-confluence/repo
+ExecStart=/usr/bin/docker compose -f infra/aws-ec2/docker-compose.ec2.yml --env-file /opt/rag-confluence/.env up -d --build
+ExecStop=/usr/bin/docker compose -f infra/aws-ec2/docker-compose.ec2.yml --env-file /opt/rag-confluence/.env down
+User=ec2-user
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable rag-confluence.service
+# Not started here, and the repo is not cloned here: this account's repo is private, so cloning needs
+# the operator's own credentials (a PAT, or SSH agent forwarding), which this script will not hold.
+# See README.md "First boot" for the clone + .env + systemctl start sequence.
