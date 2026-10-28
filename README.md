@@ -11,12 +11,12 @@ A RAG system over Confluence Cloud pages. Ask questions in a browser or terminal
 **What it is not:**
 - Not multi-turn: each question is independent, no conversation history
 - Not a login system: runs on localhost only (127.0.0.1)
-- Not real-time: builds an index once, then serves it
+- Not real-time: the refresh service re-syncs on a schedule (about every 5 minutes by default), so an edit is searchable after its next cycle
 - Not multilingual: tested on English pages (OCR also handles Finnish)
 
 ## How it works
 
-The pipeline has two paths: ingest-time (build the index once) and online (answer questions).
+The pipeline has two paths: ingest-time (build and refresh the index) and online (answer questions).
 
 ### Ingest-time flow
 
@@ -78,9 +78,9 @@ Services talk only through versioned JSON schemas in `contracts/`. Each schema i
 **Privacy and security:**
 - Embeddings and retrieval run locally (no LLM calls during search)
 - Secrets (tokens, keys, passwords) are redacted from pages (during parse) and attachments (during extract) before storage
-- External calls only to Confluence (to ingest) and AWS Bedrock (to generate answers)
+- External calls only to Confluence (to ingest) and AWS Bedrock (to generate answers), plus LangSmith when tracing is on. The embedding and reranker models are downloaded from Hugging Face on first use
 - All servers bind to 127.0.0.1 only (no network exposure)
-- LangSmith tracing is off by default; when on, only ids and timings are sent (turn off `LANGSMITH_PAYLOAD` to avoid sending question text)
+- LangSmith tracing is off by default; when on, only ids and timings are sent (keep `LANGSMITH_PAYLOAD=ids`: question text is sent from `questions` up, chunk text only at `full`)
 
 ## Prerequisites
 
@@ -166,16 +166,16 @@ Edit `.env` with your values:
 | `CONFLUENCE_BASE_URL` | Your Confluence site | `https://your-site.atlassian.net` |
 | `CONFLUENCE_EMAIL` | Your Atlassian account email | `you@example.com` |
 | `CONFLUENCE_API_TOKEN` | API token (from account settings > security) | (paste the token here, nothing else) |
-| `CONFLUENCE_SPACE_ID` | Optional: restrict to one space (numeric id) | (leave blank for all spaces) |
+| `CONFLUENCE_SPACE_ID` | Required: numeric id of the one space to sync (refresh and `ingest acl`/`delta`/`pages` refuse without it; a blank `ingest full` syncs the whole site, issue #64) | (your space id) |
 | `DATA_DIR` | Where to store pipeline artifacts | `data` (relative to repo root, made absolute by scripts) |
 | `DATABASE_URL` | Postgres connection (pgvector) | `postgresql+asyncpg://rag:rag@localhost:5432/rag` |
 | `LANGSMITH_TRACING` | Enable observability (off unless you need it) | `false` |
 | `LANGSMITH_API_KEY` | LangSmith API token (if tracing) | (leave blank) |
-| `LANGSMITH_PAYLOAD` | What LangSmith records when tracing is on | `ids` (or `full` to include question text, slower) |
+| `LANGSMITH_PAYLOAD` | What LangSmith records when tracing is on | `ids` (`questions` adds question text, `full` adds chunk text) |
 | `AWS_PROFILE` | AWS credentials profile name (from `aws configure --profile <name>`) | `default` or your profile name |
 | `AWS_REGION` | AWS region for Bedrock | `eu-west-1` or `eu-central-1` |
 | `BEDROCK_MODEL_ID` | Bedrock inference profile (from AWS console) | `eu.anthropic.claude-haiku-4-5-20251001-v1:0` |
-| `BEDROCK_MODEL_ID_JUDGE` | Optional: model for future evals (defaults to `BEDROCK_MODEL_ID`) | (leave blank) |
+| `BEDROCK_MODEL_ID_JUDGE` | Optional: model for `evals judge` (defaults to `BEDROCK_MODEL_ID`) | (leave blank) |
 | `LLM_ALLOW_NON_EU` | Only set to `1` if you override the EU guard | (leave blank) |
 | `RETRIEVE_URL` | URL of retrieve service | `http://127.0.0.1:8001` |
 | `LLM_URL` | URL of llm service | `http://127.0.0.1:8002` |
@@ -230,7 +230,7 @@ Log lines: `redacted=N kinds=[...] page=<id>` (per page); `parsed=N removed=N` (
 ```bash
 uv run --package rag-extract python -m extract
 ```
-Writes: `data/extracted/att<att_id>.json` (PDF, DOCX, XLSX, PPTX, images via OCR)  
+Writes: `data/extracted/<att_id>.json` (the id already starts with `att`) (PDF, DOCX, XLSX, PPTX, images via OCR)  
 Log lines: `redacted=N kinds=[...] attachment=<id>` (per attachment with redactions); `extract extracted=N failed=N skipped=N cached=N truncated=N removed=N` (overall)
 
 Important: PDF extraction has a 60 second timeout per file. Images via OCR also have a 60 second timeout. Zip bombs (DOCX, XLSX, PPTX) are rejected if uncompressed size > 50 MB or > 10,000 members. Individual attachments are capped at 25 MB download.
@@ -242,7 +242,7 @@ uv run --package rag-chunk python -m rag_chunk
 (Package is `rag_chunk` because Python 3.12 has a stdlib module named `chunk`.)
 
 Writes: `data/chunks/<page_id>.jsonl` (one chunk per line)  
-Log: `chunk chunks=N pages=N removed=N avg_chars=N max_chars=N attachment_chunks=N orphan_attachments=N`
+Log: `chunk chunks=N pages=N removed=N avg_chars=N max_chars=N attachment_chunks=N orphan_attachments=N redacted_chunks_dropped=N`
 
 ### Stage 5: embed (vectorize and store in pgvector)
 ```bash
@@ -265,11 +265,12 @@ Once the index is built, start the online stack:
 bash scripts/local_stack.sh start
 ```
 
-This starts pgvector (via docker compose) and four services on 127.0.0.1:
+This starts pgvector (via docker compose) and five services on 127.0.0.1:
 - 8001: retrieve (search)
 - 8002: llm (Bedrock wrapper)
 - 8003: answer (orchestrates retrieve + llm)
 - 8004: chat (web UI and CLI)
+- 8005: refresh (scheduled ingest, parse, extract, chunk, embed; serves index_status)
 
 First start loads the embedding model and (if ANSWER_MIN_SCORE is set) the reranker, which can take up to a few minutes.
 
@@ -304,7 +305,7 @@ Reason: no page matched the question well enough | the pages found do not contai
 - Title is always the page title (not the section heading)
 - URL is always the page URL (not a link to the specific section)
 
-Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach none of them (only ingest reads them). To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
+Each server starts with only the base keys (`PATH`, `HOME`, proxies) plus the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, `RETRIEVE_PRINCIPAL`, `RETRIEVE_ACL_MAX_AGE_S`, `ACL_PSEUDONYM_KEY`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`; the refresh worker gets the `CONFLUENCE_*` keys, `DATA_DIR`, `DATABASE_URL`, `INGEST_DELTA_OVERLAP_S`, `RAG_ROOT`, its `REFRESH_*` settings and HF keys. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach only the refresh worker, which passes them to its ingest child. To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
 
 ### Stop the stack
 ```bash
@@ -418,6 +419,7 @@ Redaction runs during parse (pages) and extract (attachments) to remove credenti
 - SSH private keys (PEM, OpenSSH, PKCS8)
 - JWT tokens
 - `password=` style assignments
+- usernames that sit next to a password field (`credential-username`), including markdown table columns
 
 **Important:** Redaction is best effort. Secrets already in Confluence must be rotated in place (redacted text shows `[REDACTED:kind]` in stored chunks, but the live page still exposes them). The indexed data is treated as sensitive: `data/` is gitignored.
 
@@ -478,8 +480,9 @@ rag-confluence/
     answer/               Question -> grounded answer with citations
     chat/                 CLI and web UI for answer
     evals/                Retrieval and answer metrics (deterministic)
+    refresh/              Scheduler: runs the ingest/parse/extract/chunk/embed CLIs, serves index_status
   scripts/
-    local_stack.sh        Start/stop all four online services
+    local_stack.sh        Start/stop all five online services
   pyproject.toml          Root workspace (Python 3.12, uv)
   .env.example            Template for .env (all variables documented)
   README.md               This file
@@ -510,7 +513,7 @@ Examples:
 | Bedrock `NoCredentialsError` or "profile not found" | AWS profile not configured | Run `aws configure --profile <name>` first, then set `AWS_PROFILE=<name>` in `.env` |
 | Retrieve/embed hangs or times out | Memory pressure (especially with reranker on 8 GB) | Leave `ANSWER_MIN_SCORE` empty (disables rerank); raise `ANSWER_RETRIEVE_TIMEOUT_S` to 120 (default 60) |
 | Chat not responding at http://127.0.0.1:8004 | Port 8004 already in use | Run `lsof -i :8004` to find the process; `bash scripts/local_stack.sh stop` to stop the stack; or kill the process by PID |
-| Stale process after stop | `lsof -i :8001-8004` still shows PIDs | Run `bash scripts/local_stack.sh stop`, then `lsof -i :8001 -i :8002 -i :8003 -i :8004`; kill a leftover by its PID with `kill <pid>` |
+| Stale process after stop | `lsof -i :8001-8005` still shows PIDs | Run `bash scripts/local_stack.sh stop`, then `lsof -i :8001 -i :8002 -i :8003 -i :8004 -i :8005`; kill a leftover by its PID with `kill <pid>` |
 | Tesseract not found (extract fails) | Tesseract not installed | `brew install tesseract tesseract-lang` (macOS) or `apt-get install tesseract-ocr tesseract-ocr-eng tesseract-ocr-fin` (Debian/Ubuntu) |
 | pgvector not ready | Postgres failed to start | Check `docker compose -f infra/docker-compose.yml logs pgvector`; ensure Docker is running |
 | "connection refused" to Postgres | DATABASE_URL wrong | Default is `postgresql+asyncpg://rag:rag@localhost:5432/rag`; check it matches the docker-compose user/password/db |
@@ -527,7 +530,7 @@ Examples:
 - Reranker provisionally configured: 0.10 threshold fitted to 40 questions on 8 GB machine under memory pressure; needs recalibration on larger corpora
 - Refusal threshold tuned on hand-written eval set (40 questions); not validated on diverse domains
 - Golden eval sets are small (30-50 questions): expand them for your use case
-- No page-level permissions tracking: shared spaces have no access control in this version
+- Page restrictions are enforced for one principal (`RETRIEVE_PRINCIPAL`, default `open`); there is no login, so a second real user cannot be authenticated
 
 **Future work:**
 - Multi-turn conversation (history, context carryover)

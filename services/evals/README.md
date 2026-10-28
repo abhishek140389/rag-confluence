@@ -2,7 +2,7 @@
 Scores retrieval and answers. `check`/`score`/`answer-score`/`access-check` are pure and deterministic: they read contract-defined files and never call the services themselves. `judge` (faithfulness) is the one exception: it calls `services/llm`, isolated in `evals/judge.py` so the rest of this module stays that way.
 
 ## Retrieval scoring
-- `data/golden.jsonl` (contract `contracts/golden.v1.schema.json`): one question per line, `{id, question, expected_page_ids, notes?}`. Write 30-50 real questions from your own space. Private, gitignored. Format example: `services/evals/golden.example.jsonl`.
+- `data/golden.jsonl` (contract `contracts/golden.v1.schema.json`): one question per line, `{id, question, expected_page_ids, notes?}`. Write 30-50 real questions from your own space. Current file: 41 lines (`wc -l`, 2026-10-28). Private, gitignored. Format example: `services/evals/golden.example.jsonl`.
 - `data/retrieval/results.jsonl` (contract `contracts/retrieval_result.v2.schema.json`): written by `retrieve run`, one line per golden question, `ranked` best first (chunks, pages may repeat), plus `principal_ref` and `snapshot_synced_at` recording which principal and ACL snapshot the run used.
 - Metrics: recall@k = share of questions with an expected page in the top k pages; MRR = mean of 1/rank of the first expected page (0 if absent). Ranks are per page: repeated chunks of a page use one rank.
 
@@ -13,7 +13,7 @@ Run (from repo root, DATA_DIR defaults to `data`):
 After every retrieval or chunking change: run `score` and record the recall@5 and MRR before and after the change, so the effect is measured.
 
 ## Answer scoring
-- `data/answer_golden.jsonl` (contract `contracts/answer_golden.v1.schema.json`): one question per line with expected answerable/unanswerable classification and for answerable questions, the expected page ids and a reference answer. Private, gitignored. Example: `services/evals/answer_golden.example.jsonl`. Needs at least one answerable and one unanswerable question (exit 2 otherwise); keep them roughly balanced. Typically 30 answerable (21 from golden.v1 plus real-world pages), 10 unanswerable (plausible but not in the index).
+- `data/answer_golden.jsonl` (contract `contracts/answer_golden.v1.schema.json`): one question per line with expected answerable/unanswerable classification and for answerable questions, the expected page ids and a reference answer. Private, gitignored. Example: `services/evals/answer_golden.example.jsonl`. Needs at least one answerable and one unanswerable question (exit 2 otherwise); keep them roughly balanced. Current file: 50 lines (`wc -l`, 2026-10-28). The first 40 were written by the assistant from the pages; 10 real-style ones were added 2026-09-26 (see plan.md Results). The answerable/unanswerable split is not restated here.
 - `data/answers/results.jsonl` (contract `contracts/answer_response.v1.schema.json`): written by `answer run`, one line per golden question with the model's answer, citations, and refusal status.
 
 Metrics:
