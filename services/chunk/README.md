@@ -17,4 +17,4 @@ Package is `rag_chunk`, not `chunk`: Python 3.12 ships a stdlib module named `ch
 
 Run: `uv run --package rag-chunk python -m rag_chunk` (env vars: `DATA_DIR`)
 Test: `cd services/chunk && uv run pytest`
-Trace: log line includes `chunk chunks=N pages=N removed=N avg_chars=N max_chars=N attachment_chunks=N orphan_attachments=N`.
+Trace: log line includes `chunk chunks=N pages=N removed=N avg_chars=N max_chars=N attachment_chunks=N orphan_attachments=N redacted_chunks_dropped=N`.

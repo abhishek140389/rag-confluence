@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local answer stack: pgvector, then retrieve/llm/answer servers and the chat UI on 127.0.0.1.
+# Local answer stack: pgvector, then retrieve/llm/answer servers, the chat UI and the refresh worker on 127.0.0.1.
 #   scripts/local_stack.sh [start]   start everything, wait for /health, stop on Ctrl-C
 #   scripts/local_stack.sh stop      stop what a previous start left behind
 #   scripts/local_stack.sh --dry-run print the plan (no processes, no docker), then exit
