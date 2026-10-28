@@ -49,6 +49,7 @@ class Fake:
         self.space_script: list[int] = []  # statuses for the next GETs of the space (canary, get_space, ...)
         self.fail: dict[str, int] = {}  # path fragment -> status
         self.page_size = 100
+        self.v2_size = 250
         self.readers = [
             {"principal": {"type": "access-class", "id": "ALL_LICENSED_USERS"}, "operation": {"key": "read", "targetType": "space"}},
             {"principal": {"type": "user", "id": "test-admin"}, "operation": {"key": "administer", "targetType": "space"}},
@@ -106,6 +107,19 @@ class Fake:
         if path == "/wiki/api/v2/attachments":
             return httpx.Response(200, json={"results": [
                 {"id": a, "pageId": pg, "status": "current", "title": TITLE} for a, pg in self.atts.items()], "_links": {}})
+        if path.startswith("/wiki/api/v2/pages/") and path.endswith("/ancestors"):
+            pid = path.split("/")[5]
+            if pid not in self.pages:
+                return httpx.Response(404, json={})
+            p = self.pages[pid]
+            if "v2_raw" in p:
+                return httpx.Response(200, json=p["v2_raw"])
+            chain = [{"id": a, "type": "page"} for a in p["ancestors"]]
+            start = int(req.url.params.get("start", 0))
+            links = {}
+            if start + self.v2_size < len(chain):
+                links["next"] = f"/wiki/api/v2/pages/{pid}/ancestors?limit=250&start={start + self.v2_size}"
+            return httpx.Response(200, json={"results": chain[start:start + self.v2_size], "_links": links})
         if path.startswith("/wiki/rest/api/content/"):
             rest = path[len("/wiki/rest/api/content/"):]
             pid = rest.split("/")[0]
@@ -181,7 +195,7 @@ def test_snapshot_validates_and_round_trips_through_the_evaluator(tmp_path, capl
     assert s["scope"] == {"space_ids": ["9"]}
     # read/space only ("administer" dropped); ANONYMOUS is kept faithfully and grants nothing in the evaluator
     assert [r["id"] for r in s["spaces"]["9"]["readers"]] == ["ALL_LICENSED_USERS", "ANONYMOUS"]
-    assert "acl pages=4 open=1 restricted=3 missing=0 changed=0 drift_pages=4 status=ok" in caplog.text  # nothing in state yet: all new
+    assert "acl pages=4 open=1 restricted=3 missing=0 changed=0 ancestor_mismatch=0 drift_pages=4 status=ok" in caplog.text  # nothing in state yet: all new
     rep = json.loads(report.read_text())
     check(rep, "stage_report.v1")
     assert (rep["stage"], rep["mode"], rep["result"], rep["changed"], rep["drift_pages"]) == ("ingest", "acl", "ok", False, 4)
@@ -599,3 +613,116 @@ def test_a_pagination_link_leaving_the_site_is_refused_and_never_requested(tmp_p
     assert not acl_path(tmp_path).exists()
     assert not any("evil.example" in u for u in f.requests)
     assert not any(u.startswith("http://") for u in f.requests)
+
+
+# --- v1 vs v2 ancestor guard (a Cloud folder v1 omits could hide a restriction: fail closed)
+
+def v2(f, pid, results, **extra):
+    f.pages[pid]["v2_raw"] = {"results": results, **extra}
+
+
+def guarded():
+    f = standard()
+    f.add("1010", ancestors=["1002"])
+    return f
+
+
+def test_matching_v1_and_v2_chains_keep_the_page_with_unchanged_levels(tmp_path, caplog):
+    caplog.set_level("INFO", logger="ingest")
+    f = guarded()
+    v2(f, "1010", [{"id": "1002", "type": "page"}])
+    assert run(f) == 0
+    s = snap(tmp_path)
+    assert s["pages"]["1010"]["read_levels"] == s["pages"]["1003"]["read_levels"] != []
+    assert "ancestor_mismatch=0" in caplog.text
+    assert any("/pages/1010/ancestors" in u for u in f.requests)
+
+
+def test_v2_extra_ancestor_omits_the_page_and_counts_it(tmp_path, caplog):
+    caplog.set_level("INFO", logger="ingest")
+    f = guarded()
+    v2(f, "1010", [{"id": "1002", "type": "page"}, {"id": "9999", "type": "page"}])
+    assert run(f) == 0
+    assert "1010" not in snap(tmp_path)["pages"] and "1001" in snap(tmp_path)["pages"]
+    assert "missing=1 changed=0 ancestor_mismatch=1" in caplog.text
+    assert "acl.ancestor_mismatch page=1010" in caplog.text and TITLE not in caplog.text
+
+
+def test_v2_with_a_different_id_of_the_same_length_omits_the_page(tmp_path):
+    f = guarded()
+    v2(f, "1010", [{"id": "9999", "type": "page"}])
+    assert run(f) == 0 and "1010" not in snap(tmp_path)["pages"]
+
+
+def test_v2_missing_an_ancestor_v1_has_omits_the_page(tmp_path):
+    f = guarded()
+    v2(f, "1010", [])
+    assert run(f) == 0 and "1010" not in snap(tmp_path)["pages"]
+
+
+def test_same_ids_but_a_folder_type_omits_the_page(tmp_path, caplog):
+    caplog.set_level("INFO", logger="ingest")
+    f = guarded()
+    v2(f, "1010", [{"id": "1002", "type": "folder"}])
+    assert run(f) == 0
+    assert "1010" not in snap(tmp_path)["pages"]
+    assert "ancestor_mismatch=1" in caplog.text
+
+
+def test_v2_not_found_omits_the_page_without_counting_a_mismatch(tmp_path, caplog):
+    caplog.set_level("INFO", logger="ingest")
+    f = guarded()
+    f.fail["/pages/1010/ancestors"] = 404
+    assert run(f) == 0
+    assert "1010" not in snap(tmp_path)["pages"]
+    assert "missing=1 changed=0 ancestor_mismatch=0" in caplog.text
+
+
+def test_v2_403_with_a_passing_canary_omits_only_that_page(tmp_path):
+    f = guarded()
+    f.fail["/pages/1010/ancestors"] = 403
+    assert run(f) == 0
+    assert "1010" not in snap(tmp_path)["pages"] and "1001" in snap(tmp_path)["pages"]
+
+
+def test_v2_403_with_a_failing_canary_aborts_with_exit_3(tmp_path):
+    f = guarded()
+    f.fail["/pages/1010/ancestors"] = 403
+    f.space_script = [200, 200, 401]  # canary, get_space pass; the re-check after the v2 403 fails
+    assert run(f) == 3
+    assert not acl_path(tmp_path).exists()
+
+
+# The real v2 ancestors endpoint sends no `_links.next` (checked live 2026-10-28), so this covers the
+# defensive `_pages` path only, in case the API starts paginating.
+def test_v2_ancestors_paginated_over_two_pages_are_merged(tmp_path):
+    f = standard()
+    f.add("1011", ancestors=["1001", "1002"])
+    f.v2_size = 1
+    assert run(f) == 0
+    assert "1011" in snap(tmp_path)["pages"]
+    assert sum("/pages/1011/ancestors" in u for u in f.requests) == 2
+
+
+@pytest.mark.parametrize("payload", [
+    {"nope": []},
+    {"results": "x"},
+    {"results": [{"type": "page"}]},
+    {"results": ["1002"]},
+    {"results": [{"id": 1002, "type": "page"}]},
+])
+def test_malformed_v2_payload_omits_the_page_and_counts_it(tmp_path, payload, caplog):
+    caplog.set_level("INFO", logger="ingest")
+    f = guarded()
+    f.pages["1010"]["v2_raw"] = payload
+    assert run(f) == 0
+    assert "1010" not in snap(tmp_path)["pages"]
+    assert "ancestor_mismatch=1" in caplog.text
+
+
+def test_the_report_carries_ancestor_mismatch(tmp_path):
+    f = guarded()
+    v2(f, "1010", [])
+    rep = tmp_path / "r.json"
+    assert run(f, "--report", str(rep)) == 0
+    assert json.loads(rep.read_text())["counts"]["ancestor_mismatch"] == 1

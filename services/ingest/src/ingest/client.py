@@ -260,6 +260,19 @@ class ConfluenceClient:
             f"{self._site}/wiki/rest/api/content/{page_id}", {"expand": "ancestors,version,space"}
         )
 
+    def get_ancestors_v2(self, page_id: str) -> list[dict]:
+        """v2 ancestor chain of one page ({id, type}, folders included). Used only to cross-check the v1
+        chain; a payload without a `results` list raises ValueError."""
+        out: list[dict] = []
+        try:
+            for results in self._pages(f"{self._site}/wiki/api/v2/pages/{page_id}/ancestors", {"limit": 250}):
+                if not isinstance(results, list):
+                    raise ValueError("ancestors results is not a list")
+                out.extend(results)
+        except (KeyError, TypeError, AttributeError):
+            raise ValueError("malformed ancestors payload") from None
+        return out
+
     def get_restrictions(self, page_id: str) -> dict:
         """Per-page fallback: `results[]` with one entry per operation (read, update)."""
         return self._get(
