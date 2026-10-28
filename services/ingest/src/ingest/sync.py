@@ -678,6 +678,7 @@ class AclResult:
     restricted: int = 0
     missing: int = 0  # candidates omitted because their read levels could not be resolved (fail closed)
     changed: int = 0  # restrictions changed since the previous snapshot
+    ancestor_mismatch: int = 0  # omitted because v1 and v2 ancestor chains disagree, or v2 was malformed
     drift: dict[str, list[str]] = field(default_factory=dict)  # kind -> page ids
 
     @property
@@ -808,10 +809,39 @@ def sync_acl(client: ConfluenceClient, data_dir: Path, space_id: str) -> AclResu
         if not re.fullmatch(r"[0-9]+", pid) or not isinstance(ancestors, list) or not isinstance(version, int) or version < 1:
             result.missing += 1
             continue
-        # The chain is v1 `expand=ancestors`. Unverified: it may omit Cloud folders, whose restrictions would
-        # then be missed (fail-open). Compare against v2 `pages/{id}/ancestors` at the first real run (README).
-        # An element we cannot name is never skipped: dropping an ancestor could widen access.
+        # The chain is v1 `expand=ancestors`, which may omit Cloud folders (their restrictions would then be
+        # missed: fail-open). Guard: the v2 `pages/{id}/ancestors` chain must have the same id set and only
+        # `page` types, else the page is omitted. An element we cannot name is never skipped: dropping an
+        # ancestor could widen access.
         if not all(isinstance(a, dict) and isinstance(a.get("id"), str) for a in ancestors):
+            result.missing += 1
+            continue
+        try:
+            v2 = client.get_ancestors_v2(pid)
+        except NotFound:
+            log.warning("acl.ancestors_v2_not_found page=%s", pid)
+            result.missing += 1
+            continue
+        except AuthFailed as e:
+            if e.status_code != 403:
+                raise
+            client.canary(space_id)  # AuthFailed if the token is what broke; else just this page
+            log.warning("acl.ancestors_v2_forbidden page=%s", pid)
+            result.missing += 1
+            continue
+        except ValueError:
+            v2 = None
+        if v2 is None or not all(isinstance(a, dict) and isinstance(a.get("id"), str) for a in v2):
+            log.warning("acl.ancestor_mismatch page=%s reason=malformed", pid)
+            result.ancestor_mismatch += 1
+            result.missing += 1
+            continue
+        v1_ids = {a["id"] for a in ancestors}
+        v2_ids = {a["id"] for a in v2}
+        if v1_ids != v2_ids or any(a.get("type") != "page" for a in v2):
+            log.warning("acl.ancestor_mismatch page=%s v1=%d v2=%d non_page=%d", pid, len(v1_ids), len(v2_ids),
+                        sum(1 for a in v2 if a.get("type") != "page"))
+            result.ancestor_mismatch += 1
             result.missing += 1
             continue
         levels, ok = [], True

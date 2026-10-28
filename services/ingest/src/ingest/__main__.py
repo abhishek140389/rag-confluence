@@ -210,6 +210,8 @@ def _run_acl(client: ConfluenceClient, data_dir: Path, space_id: str, counts: di
     res = sync_acl(client, data_dir, space_id)
     counts.update(
         pages=res.pages, open=res.open, restricted=res.restricted, missing=res.missing, changed=res.changed,
+        ancestor_mismatch=res.ancestor_mismatch,
+
         **{f"drift_{k}": len(v) for k, v in res.drift.items()},
     )
     return len(res.drift_pages)
@@ -288,8 +290,8 @@ def main(argv: list[str] | None = None, client: ConfluenceClient | None = None) 
         client.close()
         if args.mode == "acl":
             log.info(
-                "acl pages=%d open=%d restricted=%d missing=%d changed=%d drift_pages=%d status=%s",
-                *(counts.get(k, 0) for k in ("pages", "open", "restricted", "missing", "changed")),
+                "acl pages=%d open=%d restricted=%d missing=%d changed=%d ancestor_mismatch=%d drift_pages=%d status=%s",
+                *(counts.get(k, 0) for k in ("pages", "open", "restricted", "missing", "changed", "ancestor_mismatch")),
                 drift_pages or 0, result,
             )
         if args.report:
