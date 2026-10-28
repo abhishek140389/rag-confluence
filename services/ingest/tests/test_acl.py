@@ -621,7 +621,7 @@ def v2(f, pid, results, **extra):
     f.pages[pid]["v2_raw"] = {"results": results, **extra}
 
 
-def guarded(**kw):
+def guarded():
     f = standard()
     f.add("1010", ancestors=["1002"])
     return f
@@ -693,6 +693,8 @@ def test_v2_403_with_a_failing_canary_aborts_with_exit_3(tmp_path):
     assert not acl_path(tmp_path).exists()
 
 
+# The real v2 ancestors endpoint sends no `_links.next` (checked live 2026-10-28), so this covers the
+# defensive `_pages` path only, in case the API starts paginating.
 def test_v2_ancestors_paginated_over_two_pages_are_merged(tmp_path):
     f = standard()
     f.add("1011", ancestors=["1001", "1002"])

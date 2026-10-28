@@ -211,7 +211,6 @@ def _run_acl(client: ConfluenceClient, data_dir: Path, space_id: str, counts: di
     counts.update(
         pages=res.pages, open=res.open, restricted=res.restricted, missing=res.missing, changed=res.changed,
         ancestor_mismatch=res.ancestor_mismatch,
-
         **{f"drift_{k}": len(v) for k, v in res.drift.items()},
     )
     return len(res.drift_pages)
