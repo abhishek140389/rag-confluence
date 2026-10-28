@@ -186,6 +186,17 @@ def test_marked_hit_is_dropped_but_its_clean_sibling_from_the_same_page_is_kept(
     assert [c["chunk_id"] for c in r["citations"]] == ["c2"]  # cites the sibling, not the marked hit
 
 
+def test_url_credentials_hit_is_sent_to_the_model_and_citable():
+    masked = hit(1, text="git clone https://[REDACTED:url-credentials]@git.example.invalid/repo")
+    f = Fake(hits=[masked], reply="Clone it as shown [1].")
+    r = go(f)
+    sent = f.llms[0]["messages"][0]["content"]
+    assert "https://[REDACTED:url-credentials]@git.example.invalid/repo" in sent
+    assert not r["refused"] and [c["chunk_id"] for c in r["citations"]] == ["c1"]
+    kept, count = A._without_unsafe_hits([masked, hit(2, text="Password [REDACTED:labelled-secret]")])
+    assert kept == [masked] and count == 1
+
+
 @pytest.mark.parametrize("field,value", [
     ("title", "[REDACTED:title]"),
     ("url", "https://example.invalid/[REDACTED:url]"),
@@ -194,7 +205,7 @@ def test_marked_hit_is_dropped_but_its_clean_sibling_from_the_same_page_is_kept(
 def test_redacted_marker_in_any_visible_source_field_drops_only_that_hit(field, value):
     marked = {**hit(1), field: value}
     safe = hit(2)
-    kept, count = A._without_marked_hits([marked, safe])
+    kept, count = A._without_unsafe_hits([marked, safe])
     assert kept == [safe] and count == 1
 
 

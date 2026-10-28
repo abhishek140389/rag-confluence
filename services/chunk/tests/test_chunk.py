@@ -280,3 +280,18 @@ def test_v1_shaped_attachment_missing_truncated_is_rejected(tmp_path):
     (ext / "att2.json").write_text(json.dumps(v1_shaped))
     with pytest.raises(ValidationError):
         run(tmp_path)
+
+
+def test_url_credentials_only_section_is_kept_with_its_marker_but_a_labelled_secret_section_is_dropped(tmp_path, caplog):
+    write_page(tmp_path, sections=[
+        {"heading_path": ["T", "Clone"], "markdown": "git clone https://[REDACTED:url-credentials]@git.example.invalid/repo"},
+        {"heading_path": ["T", "Creds"], "markdown": "Password [REDACTED:labelled-secret]"},
+        {"heading_path": ["T", "Mixed"],
+         "markdown": "https://[REDACTED:url-credentials]@h.example.invalid and Password [REDACTED:labelled-secret]"},
+    ])
+    with caplog.at_level("INFO"):
+        run(tmp_path)
+    chunks = read_chunks(tmp_path)
+    assert [c["chunk_id"] for c in chunks] == ["1:0:0"]
+    assert "[REDACTED:url-credentials]" in chunks[0]["text"]
+    assert "redacted_chunks_dropped=2" in caplog.text

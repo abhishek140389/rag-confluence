@@ -423,6 +423,22 @@ def test_marked_hit_is_dropped_by_search_but_its_clean_sibling_from_the_same_pag
     assert "[REDACTED:" not in json.dumps(out)
 
 
+def test_url_credentials_hit_is_kept_and_ranked_while_a_labelled_secret_hit_is_dropped():
+    b, calls = backends(vector=["1:0:0", "1:0:1", "2:0:0"], rerank=lambda docs: [1.0] * len(docs))
+    real = b.vector
+
+    def patched(q, k, allowed):
+        ds = real(q, k, allowed)
+        ds[0].page_content = "git clone https://[REDACTED:url-credentials]@git.example.invalid/repo"
+        ds[1].page_content = "Password [REDACTED:labelled-secret]"
+        return ds
+
+    b.vector = patched
+    got = retrieve("q", b, "hybrid+rerank", top=5)
+    assert ids(got) == ["1:0:0", "2:0:0"]
+    assert sorted(calls["rerank"][0]) == ["1:0:0", "2:0:0"]
+
+
 def test_redaction_marker_drops_only_that_chunk_before_rerank_and_top_cut(caplog):
     b, calls = backends(vector=["1:0:0", "1:0:1", "2:0:0"], rerank=lambda docs: [1.0] * len(docs))
     real = b.vector

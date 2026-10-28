@@ -23,7 +23,7 @@ from pathlib import Path
 from answer.anchors import deep_link
 from rag_common import ValidationError, check, load_jsonl, write_atomic
 from rag_common.http import Route, UpstreamError, post_json, serve
-from rag_common.redact import has_marker
+from rag_common.redact import has_unsafe_marker
 from rag_common.tracing import flush, safe_kv, traced, with_text
 
 log = logging.getLogger("rag.answer")
@@ -87,13 +87,14 @@ def _block(n: int, hit: dict) -> str:
     return _CONTEXT_TAG.sub("[tag removed]", f"[{n}] {head} ({hit['url']})\n{body}")
 
 
-def _without_marked_hits(hits: list[dict]) -> tuple[list[dict], int]:
-    """Never send a marked hit to the model or cite it. A marker means ingest found sensitive
+def _without_unsafe_hits(hits: list[dict]) -> tuple[list[dict], int]:
+    """Never send an unsafe-marked hit to the model or cite it. An unsafe marker (anything but the strict
+    `[REDACTED:url-credentials]@host` shape, see rag_common.redact) means ingest found sensitive
     content in this chunk; retrieve should already have dropped it, but answer deploys
     independently and must not assume that happened. A clean sibling hit from the same page is
     kept: retrieve already enforces the ACL on it, so hiding the whole page protects nothing
     extra (see chunk/README.md)."""
-    kept = [h for h in hits if not has_marker(h["text"], h["title"], h["url"], *h["heading_path"])]
+    kept = [h for h in hits if not has_unsafe_marker(h["text"], h["title"], h["url"], *h["heading_path"])]
     return kept, len(hits) - len(kept)
 
 
@@ -191,7 +192,7 @@ def _answer_body(req: dict, deps: Deps, cfg: Config, rid: str, t0: float) -> tup
         msg = f"ANSWER_MIN_SCORE is set but retrieve runs mode {mode!r}; use hybrid+rerank or unset it"
         log.error("answer.misconfigured request_id=%s %s", rid, msg)  # the http layer logs only the exception type
         raise ValueError(msg)
-    hits, redacted_hits_dropped = _without_marked_hits(hits)
+    hits, redacted_hits_dropped = _without_unsafe_hits(hits)
     meta = {"mode": mode, "hit_chunk_ids": [h["chunk_id"] for h in hits], "top_score": hits[0]["score"] if hits else None}
     meta["redacted_hits_dropped"] = redacted_hits_dropped
     if not hits or (cfg.min_score is not None and hits[0]["score"] < cfg.min_score):
