@@ -16,7 +16,7 @@ A RAG system over Confluence Cloud pages. Ask questions in a browser or terminal
 
 ## How it works
 
-The pipeline has two paths: ingest-time (build the index once) and online (answer questions).
+The pipeline has two paths: ingest-time (build and refresh the index) and online (answer questions).
 
 ### Ingest-time flow
 
@@ -80,7 +80,7 @@ Services talk only through versioned JSON schemas in `contracts/`. Each schema i
 - Secrets (tokens, keys, passwords) are redacted from pages (during parse) and attachments (during extract) before storage
 - External calls only to Confluence (to ingest) and AWS Bedrock (to generate answers), plus LangSmith when tracing is on. The embedding and reranker models are downloaded from Hugging Face on first use
 - All servers bind to 127.0.0.1 only (no network exposure)
-- LangSmith tracing is off by default; when on, only ids and timings are sent (keep `LANGSMITH_PAYLOAD=ids`: question text is sent only at `questions`, chunk text only at `full`)
+- LangSmith tracing is off by default; when on, only ids and timings are sent (keep `LANGSMITH_PAYLOAD=ids`: question text is sent from `questions` up, chunk text only at `full`)
 
 ## Prerequisites
 
@@ -166,12 +166,12 @@ Edit `.env` with your values:
 | `CONFLUENCE_BASE_URL` | Your Confluence site | `https://your-site.atlassian.net` |
 | `CONFLUENCE_EMAIL` | Your Atlassian account email | `you@example.com` |
 | `CONFLUENCE_API_TOKEN` | API token (from account settings > security) | (paste the token here, nothing else) |
-| `CONFLUENCE_SPACE_ID` | Optional: restrict to one space (numeric id) | (leave blank for all spaces) |
+| `CONFLUENCE_SPACE_ID` | Required: numeric id of the one space to sync (refresh and `ingest acl`/`delta`/`pages` refuse without it; a blank `ingest full` syncs the whole site, issue #64) | (your space id) |
 | `DATA_DIR` | Where to store pipeline artifacts | `data` (relative to repo root, made absolute by scripts) |
 | `DATABASE_URL` | Postgres connection (pgvector) | `postgresql+asyncpg://rag:rag@localhost:5432/rag` |
 | `LANGSMITH_TRACING` | Enable observability (off unless you need it) | `false` |
 | `LANGSMITH_API_KEY` | LangSmith API token (if tracing) | (leave blank) |
-| `LANGSMITH_PAYLOAD` | What LangSmith records when tracing is on | `ids` (or `full` to include question text, slower) |
+| `LANGSMITH_PAYLOAD` | What LangSmith records when tracing is on | `ids` (`questions` adds question text, `full` adds chunk text) |
 | `AWS_PROFILE` | AWS credentials profile name (from `aws configure --profile <name>`) | `default` or your profile name |
 | `AWS_REGION` | AWS region for Bedrock | `eu-west-1` or `eu-central-1` |
 | `BEDROCK_MODEL_ID` | Bedrock inference profile (from AWS console) | `eu.anthropic.claude-haiku-4-5-20251001-v1:0` |
@@ -305,7 +305,7 @@ Reason: no page matched the question well enough | the pages found do not contai
 - Title is always the page title (not the section heading)
 - URL is always the page URL (not a link to the specific section)
 
-Each server starts with only the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, `RETRIEVE_PRINCIPAL`, `RETRIEVE_ACL_MAX_AGE_S`, `ACL_PSEUDONYM_KEY`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach only the refresh worker, which passes them to its ingest child. To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
+Each server starts with only the base keys (`PATH`, `HOME`, proxies) plus the keys it needs, not your whole `.env` or shell: retrieve gets `DATA_DIR`, `DATABASE_URL`, `RETRIEVE_PRINCIPAL`, `RETRIEVE_ACL_MAX_AGE_S`, `ACL_PSEUDONYM_KEY`, LangSmith and HF keys; llm gets the AWS and Bedrock keys and LangSmith; answer gets its URLs, thresholds, `DATA_DIR` and LangSmith; chat-ui gets `ANSWER_URL`, `CHAT_USER_REF`, `CONFLUENCE_BASE_URL`; the refresh worker gets the `CONFLUENCE_*` keys, `DATA_DIR`, `DATABASE_URL`, `INGEST_DELTA_OVERLAP_S`, `RAG_ROOT`, its `REFRESH_*` settings and HF keys. `CONFLUENCE_API_TOKEN` and `CONFLUENCE_EMAIL` reach only the refresh worker, which passes them to its ingest child. To give a service another key, add its name to that service's list in `SVC` in `scripts/local_stack.sh`; `--dry-run` prints the key names per service, never values.
 
 ### Stop the stack
 ```bash
@@ -513,7 +513,7 @@ Examples:
 | Bedrock `NoCredentialsError` or "profile not found" | AWS profile not configured | Run `aws configure --profile <name>` first, then set `AWS_PROFILE=<name>` in `.env` |
 | Retrieve/embed hangs or times out | Memory pressure (especially with reranker on 8 GB) | Leave `ANSWER_MIN_SCORE` empty (disables rerank); raise `ANSWER_RETRIEVE_TIMEOUT_S` to 120 (default 60) |
 | Chat not responding at http://127.0.0.1:8004 | Port 8004 already in use | Run `lsof -i :8004` to find the process; `bash scripts/local_stack.sh stop` to stop the stack; or kill the process by PID |
-| Stale process after stop | `lsof -i :8001-8004` still shows PIDs | Run `bash scripts/local_stack.sh stop`, then `lsof -i :8001 -i :8002 -i :8003 -i :8004`; kill a leftover by its PID with `kill <pid>` |
+| Stale process after stop | `lsof -i :8001-8005` still shows PIDs | Run `bash scripts/local_stack.sh stop`, then `lsof -i :8001 -i :8002 -i :8003 -i :8004 -i :8005`; kill a leftover by its PID with `kill <pid>` |
 | Tesseract not found (extract fails) | Tesseract not installed | `brew install tesseract tesseract-lang` (macOS) or `apt-get install tesseract-ocr tesseract-ocr-eng tesseract-ocr-fin` (Debian/Ubuntu) |
 | pgvector not ready | Postgres failed to start | Check `docker compose -f infra/docker-compose.yml logs pgvector`; ensure Docker is running |
 | "connection refused" to Postgres | DATABASE_URL wrong | Default is `postgresql+asyncpg://rag:rag@localhost:5432/rag`; check it matches the docker-compose user/password/db |
