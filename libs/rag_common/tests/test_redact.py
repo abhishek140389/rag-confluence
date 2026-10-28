@@ -2,7 +2,9 @@ import re
 
 import pytest
 
-from rag_common.redact import has_marker, patterns_fingerprint, redact, redact_section
+from rag_common.redact import (
+    SAFE_IN_PLACE_KINDS, _PATTERNS, has_unsafe_marker, patterns_fingerprint, redact, redact_section,
+)
 
 # Values below are synthetic fakes, not real secrets, shaped to match each pattern.
 H = "deadbeef" * 5  # invented 40-hex
@@ -472,15 +474,80 @@ def test_credential_username_patterns_are_idempotent():
     assert once == twice and found_twice == []
 
 
-# --- has_marker: the one shared marker-check helper, used by chunk, retrieve and answer
+# --- has_unsafe_marker: the one shared fail-closed marker check, used by chunk, retrieve and answer
 
 
-def test_has_marker_true_when_any_text_carries_a_redaction_marker():
-    assert has_marker("clean", "[REDACTED:credential-username]") is True
-    assert has_marker("[REDACTED:labelled-secret]") is True
+def test_url_credentials_marker_alone_is_safe_to_keep():
+    assert has_unsafe_marker("clone https://[REDACTED:url-credentials]@git.example.invalid/repo") is False
+    assert has_unsafe_marker("a https://[REDACTED:url-credentials]@h1.example.invalid/x and "
+                             "https://[REDACTED:url-credentials]@h2.example.invalid/y") is False
 
 
-def test_has_marker_false_for_clean_text_and_handles_none_and_empty():
-    assert has_marker("clean", "also clean") is False
-    assert has_marker() is False
-    assert has_marker(None, "", "clean") is False
+@pytest.mark.parametrize("text", [
+    "see (https://[REDACTED:url-credentials]@git.example.invalid/r.git)",
+    "clone https://[REDACTED:url-credentials]@git.example.invalid/r.git.",
+])
+def test_safe_shape_allows_trailing_punctuation(text):
+    assert has_unsafe_marker(text) is False
+
+
+@pytest.mark.parametrize("text", [
+    "[REDACTED:url-credentials]\nnext line",  # marker not followed by @
+    "[REDACTED:url-credentials] and [REDACTED:url-credentials]",  # no @host
+    "[REDACTED:url-credentials-x]@host.example.invalid",  # prefix kind
+    "[REDACTED:[REDACTED:url-credentials]@host.example.invalid",  # nested malformed
+    "[REDACTED:url-credentials]@ss:w0@rd@host.example.invalid",  # second @ after marker
+    "https://[REDACTED:url-credentials]@git.example.invalid/r.git then Password [REDACTED:labelled-secret]",
+])
+def test_url_credentials_marker_outside_safe_shape_is_unsafe(text):
+    assert has_unsafe_marker(text) is True
+
+
+@pytest.mark.parametrize("raw", [
+    "https://deploy:Pa@ss:w0rd9@git.example.invalid/r.git",
+    "https://deploy:Zx9QwErTyUiOp1234abcd\nEFGH5678ijkl@git.example.invalid/r.git",
+    "https://deploy:Pa@ss/w0rd9@git.example.invalid/r.git",
+])
+def test_leaky_url_credentials_shapes_stay_unsafe_after_redact(raw):
+    clean, kinds = redact(raw)
+    assert "url-credentials" in kinds
+    assert has_unsafe_marker(clean) is True
+
+
+def test_clean_url_credentials_shape_is_safe_after_redact():
+    clean, _ = redact("https://user:invented-pass@git.example.invalid/r.git")
+    assert has_unsafe_marker(clean) is False
+
+
+@pytest.mark.parametrize("text", [
+    "[REDACTED:labelled-secret]",
+    "Username\n[REDACTED:credential-username]",
+    "[REDACTED:url-credentials] then [REDACTED:labelled-secret]",
+    "token [REDACTED:sonarqube-token]",
+    "[REDACTED:foo]",
+    "[REDACTED:",
+    "[REDACTED:url-credentials",  # unclosed, even though the kind prefix is safe
+])
+def test_any_other_unknown_or_malformed_marker_is_unsafe(text):
+    assert has_unsafe_marker("clean", text) is True
+
+
+def test_has_unsafe_marker_false_for_clean_text_and_handles_none_and_empty():
+    assert has_unsafe_marker("clean", "also clean") is False
+    assert has_unsafe_marker() is False
+    assert has_unsafe_marker(None, "", "clean") is False
+
+
+def test_has_unsafe_marker_is_exact_case():
+    assert has_unsafe_marker("[redacted:labelled-secret]") is False
+
+
+def test_round_trip_url_credentials_is_safe_but_a_credential_block_is_not():
+    url_text, kinds = redact("git clone https://demouser:demopass99@git.example.invalid/team/repo.git")
+    assert "url-credentials" in kinds and has_unsafe_marker(url_text) is False
+    block_text, kinds = redact("Username: demo-user-example\nPassword: Xq7Lm2Rp9Tz4Kw8V")
+    assert kinds and "[REDACTED:" in block_text and has_unsafe_marker(block_text) is True
+
+
+def test_every_safe_in_place_kind_is_a_real_pattern_kind():
+    assert SAFE_IN_PLACE_KINDS <= {kind for kind, _ in _PATTERNS}

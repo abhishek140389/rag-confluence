@@ -218,9 +218,23 @@ def redact(text: str) -> tuple[str, list[str]]:
     return text, found
 
 
-def has_marker(*texts: str | None) -> bool:
-    """True if any text carries a redaction marker. Exact case: only redact() writes markers."""
-    return any(text and MARKER in text for text in texts)
+# Markers that may stay in indexed text, but only in a strict shape. Keyed by kind so a new safe kind
+# forces its shape to be written. url-credentials: redact() can leave a secret tail when a password holds
+# "@" followed by ":" or "/", or when a wrapped token is cropped. In both cases a second "@" or whitespace
+# follows the marker, so only "marker @ one-run-without-@ then whitespace/end" counts as fully masked.
+_SAFE_SHAPES: dict[str, re.Pattern] = {
+    "url-credentials": re.compile(r"\[REDACTED:url-credentials\]@[^\s@]+(?=\s|$)"),
+}
+SAFE_IN_PLACE_KINDS: frozenset[str] = frozenset(_SAFE_SHAPES)
+
+
+def has_unsafe_marker(*texts: str | None) -> bool:
+    """True if any text carries a redaction marker that is not in a safe shape (see _SAFE_SHAPES).
+    Fail closed: unknown, malformed or oddly shaped markers count as unsafe. Exact case: only redact() writes markers."""
+    return any(
+        text and text.count(MARKER) > sum(len(shape.findall(text)) for shape in _SAFE_SHAPES.values())
+        for text in texts
+    )
 
 
 def redact_section(section: dict) -> tuple[dict, list[str]]:

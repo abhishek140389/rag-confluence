@@ -10,7 +10,7 @@ from pathlib import Path
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from rag_common import check, prune, write_atomic
-from rag_common.redact import has_marker
+from rag_common.redact import has_unsafe_marker
 
 # ~1200 chars is ~300 tokens for English prose; bge-small reads at most 512 tokens (1600 chars overshot on 2 of 40 real chunks).
 # Token-exact length comes with the embed stage, which owns the tokenizer.
@@ -116,7 +116,7 @@ def run(
             chunks += att_chunks  # page's own chunks first, then its attachments' chunks
         kept = []
         for c in chunks:
-            if has_marker(c["text"], c["title"], c["url"], *c["heading_path"]):
+            if has_unsafe_marker(c["text"], c["title"], c["url"], *c["heading_path"]):
                 # Drop only this chunk, chunk ids are not renumbered: a clean sibling chunk from the
                 # same page is still searchable (retrieve already enforces the ACL on it; hiding the
                 # whole page would protect nothing extra, see plan.md decision A3).

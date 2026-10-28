@@ -32,7 +32,7 @@ from rag_common import ValidationError, check, load_jsonl, write_atomic
 from rag_common.acl import (MAX_FUTURE_S, AclUnavailable, Principal, Snapshot, allowed_pages, load_snapshot,
                             page_version, parse_principal, principal_ref)
 from rag_common.http import Route, UpstreamError, serve
-from rag_common.redact import has_marker
+from rag_common.redact import has_unsafe_marker
 from rag_common.tracing import flush, safe_kv, traced, with_text
 from rag_store import (CONTENT_COLUMN, DEFAULT_DSN, ID_COLUMN, METADATA_JSON_COLUMN, TABLE,
                        TSV_COLUMN)
@@ -122,9 +122,9 @@ def keyword_query(question: str) -> str:
     return " | ".join(dict.fromkeys(words))
 
 
-def _doc_has_marker(d: Document) -> bool:
+def _doc_is_unsafe(d: Document) -> bool:
     m = d.metadata
-    return has_marker(d.page_content, m.get("title", ""), m.get("url", ""), *(m.get("heading_path") or []))
+    return has_unsafe_marker(d.page_content, m.get("title", ""), m.get("url", ""), *(m.get("heading_path") or []))
 
 
 @traced(
@@ -168,10 +168,10 @@ def _vector_or_keyword_inputs(inputs: dict) -> dict:
 def _vector_or_keyword_outputs(outputs: list[Document] | None) -> dict:
     if outputs is None:  # the traced call raised
         return {}
-    # chunk_ids lists every candidate (search() does the real marker filtering downstream); the
-    # full-payload chunk_text omits a marked doc's own text so it never reaches LangSmith either way.
+    # chunk_ids lists every candidate (search() does the real unsafe-marker filtering downstream); the
+    # full-payload chunk_text omits an unsafe-marked doc's own text so it never reaches LangSmith either way.
     return {**safe_kv(count=len(outputs), chunk_ids=[d.metadata["chunk_id"] for d in outputs]),
-            **with_text("full", chunk_text=[d.page_content for d in outputs if not _doc_has_marker(d)])}
+            **with_text("full", chunk_text=[d.page_content for d in outputs if not _doc_is_unsafe(d)])}
 
 
 def _rerank_inputs(inputs: dict) -> dict:
@@ -213,7 +213,7 @@ def search(question: str, backends: Backends, mode: str, *, fetch: int = FETCH, 
         rankings.append(branch(backends.vector))
     if mode != "vector":
         rankings.append(branch(backends.keyword))
-    redacted_ids = {cid for cid, d in docs.items() if _doc_has_marker(d)}
+    redacted_ids = {cid for cid, d in docs.items() if _doc_is_unsafe(d)}
     if redacted_ids:
         # Drop only the marked chunk(s) before fusion or reranking. A clean sibling chunk from the
         # same page is kept: retrieve already enforces the ACL on it, so hiding the whole page would
@@ -268,8 +268,8 @@ def hit_from(doc: Document, score: float) -> dict | None:
     response. Empty title falls back to heading_path[0] only when that is itself non-empty (chunking puts the
     page title first, attachments included); a blank first entry means the title is unknown, and falling back
     to a later heading would show a section name as the page title. Empty title with no such fallback, empty
-    url, or no text left after stripping the embedded heading prefix, drops the hit. A redaction marker is not
-    re-checked here: search() already drops every marked chunk before this is called (run/ask/serve all go
+    url, or no text left after stripping the embedded heading prefix, drops the hit. An unsafe redaction marker is not
+    re-checked here: search() already drops every unsafe-marked chunk before this is called (run/ask/serve all go
     through search())."""
     m = doc.metadata
     heading = [h for h in (m.get("heading_path") or []) if _clean(h)]
