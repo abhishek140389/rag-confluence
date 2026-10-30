@@ -21,7 +21,11 @@ rule exists in one place.
 
 judge is the faithfulness judge: the only command here with a network dependency (purpose=judge
 calls to services/llm), isolated in evals.judge so this module's other commands stay pure and
-deterministic. See evals.judge's module docstring for the faithfulness definition and the drift gap."""
+deterministic. See evals.judge's module docstring for the faithfulness definition and the drift gap.
+
+correctness is the second judge, same module and same purpose=judge path: it compares each answer to
+the golden reference_answer (fact coverage plus a contradiction flag; the script decides correct /
+partial / incorrect). It never sees the sources, so it needs no chunk loading and has no drift gap."""
 import argparse
 import json
 import math
@@ -35,7 +39,7 @@ from rag_common.acl import OPEN, allowed_pages, load_snapshot, parse_principal, 
 from rag_common.http import UpstreamError, post_json
 from rag_common.tracing import flush, safe_kv, traced
 
-from evals.judge import _join_answers, _reject_duplicate_golden, agreement, judge_answers
+from evals.judge import _join_answers, _reject_duplicate_golden, agreement, correctness_agreement, judge_answers, judge_correctness
 
 DEFAULT_ACL_MAX_AGE_S = 3600.0
 
@@ -46,6 +50,7 @@ MIN_CITATION = 0.85
 MIN_REFUSED = 0.80
 MIN_FAITHFUL = 0.85  # set before any measurement, flags not constants
 MIN_AGREEMENT = 0.80
+MIN_CORRECT = 0.70  # set before any measurement; per-question stricter than 0.85 faithful (all facts, no contradiction)
 
 
 def _score_inputs(inputs: dict) -> dict:
@@ -356,15 +361,79 @@ def _judge_command(d: Path, a: argparse.Namespace, complete: Callable[[dict], di
     return 0 if limited or not failed else 1
 
 
+def _correctness_command(d: Path, a: argparse.Namespace, complete: Callable[[dict], dict]) -> int:
+    report_path = d / "evals" / "correctness_report.json"
+    agreement_block = None
+    try:
+        golden = load_jsonl(d / "answer_golden.jsonl", "answer_golden.v1")
+        if not golden:
+            raise ValueError("answer_golden.jsonl has no questions")
+        results = load_jsonl(a.results, "answer_response.v1")
+        m = judge_correctness(golden, results, complete, a.limit)
+        if a.labels is not None:
+            agreement_block = correctness_agreement(m["per_question"], load_jsonl(a.labels, "correctness_label.v1"))
+    except (OSError, ValueError, UpstreamError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        report_path.unlink(missing_ok=True)
+        return 2
+    finally:
+        flush()
+
+    limited = a.limit is not None
+    thresholds = {"min_correct": a.min_correct}
+    failed = [] if limited else ["correct_rate"] if m["correct_rate"] < a.min_correct else []
+    if agreement_block is not None:
+        thresholds["min_agreement"] = a.min_agreement
+        if not limited and (agreement_block["labelled"] == 0 or agreement_block["agreement"] < a.min_agreement
+                             or agreement_block["judge_over_human"] > 0):
+            failed.append("agreement")
+
+    report = {"prompt_version": m["prompt_version"], "judge_model_ids": m["judge_model_ids"],
+              "answer_model_ids": m["answer_model_ids"], "judge_is_answer_model": m["judge_is_answer_model"],
+              "questions_judged": m["questions_judged"], "correct_rate": round(m["correct_rate"], 4),
+              "partial_rate": round(m["partial_rate"], 4), "incorrect_rate": round(m["incorrect_rate"], 4),
+              "fact_coverage": round(m["fact_coverage"], 4), "contradictions": m["contradictions"],
+              "unparsed": m["unparsed"], "unparsed_ids": m["unparsed_ids"],
+              "refused_answerable": m["refused_answerable"], "refused_answerable_ids": m["refused_answerable_ids"],
+              "correct_of_answerable": round(m["correct_of_answerable"], 4),
+              "per_question": m["per_question"], "agreement": agreement_block, "thresholds": thresholds,
+              "failed": failed, "passed": None if limited else not failed, "limit": a.limit, "usage": m["usage"]}
+    write_atomic(report_path, json.dumps(report, indent=2))
+
+    shown = 0
+    for p in m["per_question"]:
+        if shown >= 10:
+            break
+        if not p["parsed"]:
+            print(f"UNPARSED {p['id']}")
+        elif p["verdict"] == "incorrect":
+            print(f"INCORRECT {p['id']}")
+        elif p["verdict"] == "partial":
+            print(f"PARTIAL {p['id']}: {p['facts'] - p['covered']} of {p['facts']} facts missing")
+        else:
+            continue
+        shown += 1
+
+    agr_str = f"{agreement_block['agreement']:.3f}" if agreement_block is not None else "-"
+    judge_model = ",".join(m["judge_model_ids"]) or "-"
+    tail = f"DEV (limit {a.limit}, no gate)" if limited else ("PASS" if not failed else "FAIL " + ",".join(failed))
+    print(f"correctness-eval judged={m['questions_judged']} correct={m['correct_rate']:.3f} "
+          f"partial={m['partial_rate']:.3f} fact_coverage={m['fact_coverage']:.3f} unparsed={m['unparsed']} "
+          f"refused_answerable={m['refused_answerable']} agreement={agr_str} "
+          f"judge_model={judge_model} same_as_answer={m['judge_is_answer_model']} {tail}")
+    return 0 if limited or not failed else 1
+
+
 def main(argv: list[str] | None = None, make_complete: Callable[[], Callable[[dict], dict]] | None = None) -> int:
     """check: validate the golden set against the corpus. score: compute metrics, gate on --min-recall.
     access-check: leak eval for one principal against retrieval_result.v2 and data/acl/acl.json.
     judge: faithfulness judge over answer_response.v1 results, gate on --min-faithful (and
-    --min-agreement when --labels is given). `make_complete` mirrors answer.main's make_deps: a test
+    --min-agreement when --labels is given). correctness: reference-answer judge, gate on --min-correct
+    (and --min-agreement when --labels is given). `make_complete` mirrors answer.main's make_deps: a test
     injection hook, real runs build a lambda posting to LLM_URL.
     Exit codes: 0 ok (or a --limit dev run), 1 problems found or below threshold (or leaks found), 2 unusable input."""
     ap = argparse.ArgumentParser(prog="evals")
-    ap.add_argument("command", choices=("check", "score", "answer-score", "access-check", "judge"))
+    ap.add_argument("command", choices=("check", "score", "answer-score", "access-check", "judge", "correctness"))
     ap.add_argument("--data-dir", type=Path, default=Path(os.environ.get("DATA_DIR", "data")))
     ap.add_argument("--k", type=int, default=K)
     ap.add_argument("--min-recall", type=float, default=MIN_RECALL)
@@ -372,6 +441,7 @@ def main(argv: list[str] | None = None, make_complete: Callable[[], Callable[[di
     ap.add_argument("--min-citation", type=float, default=MIN_CITATION)
     ap.add_argument("--min-refused", type=float, default=MIN_REFUSED)
     ap.add_argument("--min-faithful", type=float, default=MIN_FAITHFUL)
+    ap.add_argument("--min-correct", type=float, default=MIN_CORRECT)
     ap.add_argument("--min-agreement", type=float, default=MIN_AGREEMENT)
     ap.add_argument("--principal", type=str, default=None)
     ap.add_argument("--results", type=Path, default=None)
@@ -381,7 +451,7 @@ def main(argv: list[str] | None = None, make_complete: Callable[[], Callable[[di
     a = ap.parse_args(argv)
     if a.k < 1:
         ap.error("--k must be at least 1")
-    for flag in ("min_recall", "min_answered", "min_citation", "min_refused", "min_faithful", "min_agreement"):
+    for flag in ("min_recall", "min_answered", "min_citation", "min_refused", "min_faithful", "min_correct", "min_agreement"):
         if not (math.isfinite(v := getattr(a, flag)) and 0 <= v <= 1):  # nan would make every gate pass
             ap.error(f"--{flag.replace('_', '-')} must be a number between 0 and 1")
     if a.limit is not None and a.limit < 1:
@@ -389,11 +459,11 @@ def main(argv: list[str] | None = None, make_complete: Callable[[], Callable[[di
     d = a.data_dir
     if a.command == "answer-score":
         return _answer_score_command(d, a)
-    if a.command == "judge":
+    if a.command in ("judge", "correctness"):
         if a.results is None:
             a.results = d / "answers" / "results.jsonl"
         complete = (make_complete or (lambda: real_complete(os.environ.get("LLM_URL", "http://127.0.0.1:8002"))))()
-        return _judge_command(d, a, complete)
+        return (_judge_command if a.command == "judge" else _correctness_command)(d, a, complete)
     if a.command == "access-check":
         if not (math.isfinite(a.acl_max_age_s) and a.acl_max_age_s > 0):
             ap.error("--acl-max-age-s must be a finite number > 0")

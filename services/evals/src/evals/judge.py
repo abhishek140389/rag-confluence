@@ -1,4 +1,4 @@
-"""Faithfulness judge: purpose=judge calls to services/llm. The only network-dependent code in
+"""LLM judges (faithfulness, correctness): purpose=judge calls to services/llm. The only network-dependent code in
 evals, kept in its own module so __main__.py's "pure and deterministic" claim stays true for
 score/answer-score/access-check.
 
@@ -7,7 +7,13 @@ not every block retrieve returned -- this matches answer.v2's own rule ("cite ev
 number of the block it came from"), so checking against cited blocks tests exactly the promise the
 answer makes. Context is rebuilt from the citations plus data/chunks, not from a new contract field.
 
-Drift gap: a chunk whose text changed under the same chunk_id and title since `answer run` produced
+Correctness = the answer covers the facts of the golden reference_answer and contradicts none of them.
+The model only lists the reference facts and marks each covered or not (plus one contradicts flag);
+the verdict (correct / partial / incorrect) is decided by the script. The correctness judge never
+sees the sources, so it needs no chunk loading and has no drift gap. Refused answerable questions
+are not judged (answer-score already gates refusals); they are counted in refused_answerable.
+
+Drift gap (faithfulness): a chunk whose text changed under the same chunk_id and title since `answer run` produced
 the results file is undetected (only chunk_id and title are checked, not content or mtime, since
 `chunk` rewrites every file on every run regardless of change). Run `evals judge` right after
 `answer run`, nothing else in between."""
@@ -22,7 +28,8 @@ from rag_common.http import UpstreamError
 from rag_common.tracing import safe_kv, traced
 
 JUDGE_PROMPT_VERSION = "judge.v1"
-_TAG = re.compile(r"<\s*/?\s*(sources|answer|question)", re.I)  # a source or the answer must not be able to close our data wrappers
+CORRECTNESS_PROMPT_VERSION = "correctness.v1"
+_TAG = re.compile(r"<\s*/?\s*(sources|answer|question|reference)", re.I)  # a source or the answer must not be able to close our data wrappers
 _FAKE_HEADER = re.compile(r"(?m)^[ \t]*\[(\d+)\]")  # a chunk must not be able to look like one of our numbered block headers
 _FENCE = re.compile(r"^```[a-zA-Z]*\n?|```\s*$")
 
@@ -51,9 +58,8 @@ def build_judge_request(qid: str, question: str, answer_text: str, blocks: list[
             "max_tokens": 1024, "temperature": 0}
 
 
-def parse_verdict(text: str) -> dict | None:
-    """Fail-closed: anything not exactly {"claims": [{"claim": str, "supported": bool}, ...]},
-    non-empty, returns None. `supported` must be a real bool: "true" (string) and 1 (int) are rejected."""
+def _json_object(text: str) -> dict | None:
+    """The outermost {...} of a reply (fence stripped) as a dict, else None."""
     text = _FENCE.sub("", text.strip()).strip()
     start, end = text.find("{"), text.rfind("}")
     if start == -1 or end == -1 or end < start:
@@ -62,7 +68,14 @@ def parse_verdict(text: str) -> dict | None:
         obj = json.loads(text[start:end + 1])
     except ValueError:
         return None
-    if not isinstance(obj, dict):
+    return obj if isinstance(obj, dict) else None
+
+
+def parse_verdict(text: str) -> dict | None:
+    """Fail-closed: anything not exactly {"claims": [{"claim": str, "supported": bool}, ...]},
+    non-empty, returns None. `supported` must be a real bool: "true" (string) and 1 (int) are rejected."""
+    obj = _json_object(text)
+    if obj is None:
         return None
     claims = obj.get("claims")
     if not isinstance(claims, list) or not claims:
@@ -76,12 +89,57 @@ def parse_verdict(text: str) -> dict | None:
     return obj
 
 
+def build_correctness_request(qid: str, question: str, reference: str, answer_text: str) -> dict:
+    """The judge sees only question, reference and answer: never the sources."""
+    user = (f"<question>{_neutralize(question)}</question>\n<reference>\n{_neutralize(reference)}\n</reference>\n"
+            f"<answer>\n{_neutralize(answer_text)}\n</answer>")
+    return {"schema_version": 1, "request_id": qid, "user_ref": "eval", "purpose": "judge",
+            "system": load_judge_prompt(CORRECTNESS_PROMPT_VERSION), "messages": [{"role": "user", "content": user}],
+            "max_tokens": 1024, "temperature": 0}
+
+
+def parse_correctness(text: str) -> dict | None:
+    """Fail-closed: anything not exactly {"facts": [{"fact": str, "covered": bool}, ...], "contradicts": bool},
+    facts non-empty, returns None. Both flags must be real bools."""
+    obj = _json_object(text)
+    if obj is None or not isinstance(obj.get("contradicts"), bool):
+        return None
+    facts = obj.get("facts")
+    if not isinstance(facts, list) or not facts:
+        return None
+    for f in facts:
+        if not isinstance(f, dict):
+            return None
+        fact, covered = f.get("fact"), f.get("covered")
+        if not isinstance(fact, str) or not fact or not isinstance(covered, bool):
+            return None
+    return obj
+
+
+def correctness_verdict(covered: int, total: int, contradicts: bool) -> str:
+    if contradicts or covered == 0:
+        return "incorrect"
+    return "correct" if covered == total else "partial"
+
+
 def _judge_outputs(outputs: dict | None) -> dict:
     """Numbers and model ids only, never claim, answer or question text."""
     if outputs is None:
         return {}
     return safe_kv(questions_judged=outputs["questions_judged"], faithful_rate=round(outputs["faithful_rate"], 4),
                    claim_support=round(outputs["claim_support"], 4), unparsed=outputs["unparsed"],
+                   judge_model_ids=outputs["judge_model_ids"], answer_model_ids=outputs["answer_model_ids"],
+                   judge_is_answer_model=outputs["judge_is_answer_model"])
+
+
+def _correctness_outputs(outputs: dict | None) -> dict:
+    """Numbers and model ids only, never fact, reference, answer or question text."""
+    if outputs is None:
+        return {}
+    return safe_kv(questions_judged=outputs["questions_judged"], correct_rate=round(outputs["correct_rate"], 4),
+                   partial_rate=round(outputs["partial_rate"], 4), fact_coverage=round(outputs["fact_coverage"], 4),
+                   contradictions=outputs["contradictions"], unparsed=outputs["unparsed"],
+                   refused_answerable=outputs["refused_answerable"],
                    judge_model_ids=outputs["judge_model_ids"], answer_model_ids=outputs["answer_model_ids"],
                    judge_is_answer_model=outputs["judge_is_answer_model"])
 
@@ -185,30 +243,106 @@ def judge_answers(golden: list[dict], results: list[dict], chunks_by_id: dict[st
             "unparsed": unparsed, "unparsed_ids": unparsed_ids, "per_question": per_question, "usage": usage}
 
 
-def agreement(per_question: list[dict], labels: list[dict]) -> dict:
+def _agreement(per_question: list[dict], labels: list[dict], field: str, rank: Callable[[object], int],
+               file_label: str) -> dict:
     """A label whose answer_sha256 no longer matches the judged answer is stale: it graded a
     different answer text (`answer run` regenerated it) and must never be scored. A label id absent
     from per_question is a usage error, not a stale label: raise so the caller exits 2. A duplicate
-    label id is also a usage error: it would double-count one answer's agreement or disagreement."""
+    label id is also a usage error: it would double-count one answer's agreement or disagreement.
+    `rank` orders the label values; judge_over_human = judge ranked above the human."""
     if dups := sorted(i for i, n in Counter(l["id"] for l in labels).items() if n > 1):
-        raise ValueError(f"duplicate ids in judge_labels: {dups}")
+        raise ValueError(f"duplicate ids in {file_label}: {dups}")
     by_id = {p["id"]: p for p in per_question}
     if unknown := sorted({l["id"] for l in labels} - set(by_id)):
-        raise ValueError(f"judge_labels reference ids not in this judge run: {unknown}")
+        raise ValueError(f"{file_label} reference ids not in this judge run: {unknown}")
 
-    stale = agree = judge_yes_human_no = judge_no_human_yes = 0
+    stale = agree = over = under = 0
     for label in labels:
         p = by_id[label["id"]]
         if label["answer_sha256"] != p["answer_sha256"]:
             stale += 1
             continue
-        if p["faithful"] == label["faithful"]:
+        j, h = rank(p[field]), rank(label[field])
+        if j == h:
             agree += 1
-        elif p["faithful"] and not label["faithful"]:
-            judge_yes_human_no += 1
+        elif j > h:
+            over += 1
         else:
-            judge_no_human_yes += 1
+            under += 1
     labelled = len(labels) - stale
     return {"labelled": labelled, "stale_labels": stale, "agree": agree,
-            "agreement": agree / labelled if labelled else 0.0,
-            "judge_yes_human_no": judge_yes_human_no, "judge_no_human_yes": judge_no_human_yes}
+            "agreement": agree / labelled if labelled else 0.0, "judge_over_human": over, "judge_under_human": under}
+
+
+def agreement(per_question: list[dict], labels: list[dict]) -> dict:
+    """Faithfulness agreement (bool scale). Keys keep their original names."""
+    out = _agreement(per_question, labels, "faithful", int, "judge_labels")
+    over, under = out.pop("judge_over_human"), out.pop("judge_under_human")
+    return {**out, "judge_yes_human_no": over, "judge_no_human_yes": under}
+
+
+_VERDICT_RANK = {"incorrect": 0, "partial": 1, "correct": 2}
+
+
+def correctness_agreement(per_question: list[dict], labels: list[dict]) -> dict:
+    """Correctness agreement on the 3-level scale incorrect < partial < correct."""
+    return _agreement(per_question, labels, "verdict", _VERDICT_RANK.__getitem__, "correctness_labels")
+
+
+@traced(name="evals.correctness", run_type="chain", process_inputs=lambda inputs: {}, process_outputs=_correctness_outputs)
+def judge_correctness(golden: list[dict], results: list[dict], complete: Callable[[dict], dict],
+                      limit: int | None = None) -> dict:
+    """Join golden and results (see _join_answers). Judge every answerable, non-refused result in golden
+    order, first `limit` if given. Unanswerable questions are excluded; refused answerable ones are
+    not judged but counted (refused_answerable) and folded into correct_of_answerable = correct /
+    (judged + refused answerable), so under --limit the denominator shrinks with the judged set."""
+    _reject_duplicate_golden(golden)
+    by_id = _join_answers(golden, results)
+    answerable = [q for q in golden if q["answerable"]]
+    refused_ids = [q["id"] for q in answerable if by_id[q["id"]]["refused"]]
+    eligible = [q for q in answerable if not by_id[q["id"]]["refused"]]
+    to_judge = eligible if limit is None else eligible[:limit]
+    if not to_judge:
+        raise ValueError("no answered answerable results to judge")
+
+    per_question, judge_model_ids, answer_model_ids = [], set(), set()
+    total_facts = total_covered = unparsed = contradictions = 0
+    unparsed_ids: list[str] = []
+    usage = {"input_tokens": 0, "output_tokens": 0}
+
+    for q in to_judge:
+        res = by_id[q["id"]]
+        answer_model_ids.add(res["model_id"])
+        resp = _call(complete, build_correctness_request(q["id"], q["question"], q["reference_answer"], res["answer"]))
+        judge_model_ids.add(resp["model_id"])
+        usage["input_tokens"] += resp["usage"]["input_tokens"]
+        usage["output_tokens"] += resp["usage"]["output_tokens"]
+        parsed = None if resp["stop_reason"] == "max_tokens" else parse_correctness(resp["text"])
+        answer_sha256 = hashlib.sha256(res["answer"].encode("utf-8")).hexdigest()
+        if parsed is None:
+            unparsed += 1
+            unparsed_ids.append(q["id"])
+            per_question.append({"id": q["id"], "verdict": "incorrect", "parsed": False, "facts": 0, "covered": 0,
+                                 "contradicts": False, "answer_sha256": answer_sha256, "missing": []})
+            continue
+        facts = parsed["facts"]
+        n_covered = sum(1 for f in facts if f["covered"])
+        total_facts += len(facts)
+        total_covered += n_covered
+        contradictions += parsed["contradicts"]
+        per_question.append({"id": q["id"], "verdict": correctness_verdict(n_covered, len(facts), parsed["contradicts"]),
+                             "parsed": True, "facts": len(facts), "covered": n_covered,
+                             "contradicts": parsed["contradicts"], "answer_sha256": answer_sha256,
+                             "missing": [f["fact"] for f in facts if not f["covered"]]})
+
+    n = len(per_question)
+    counts = Counter(p["verdict"] for p in per_question)
+    return {"prompt_version": CORRECTNESS_PROMPT_VERSION, "judge_model_ids": sorted(judge_model_ids),
+            "answer_model_ids": sorted(answer_model_ids), "judge_is_answer_model": bool(judge_model_ids & answer_model_ids),
+            "questions_judged": n, "correct_rate": counts["correct"] / n, "partial_rate": counts["partial"] / n,
+            "incorrect_rate": counts["incorrect"] / n,
+            "fact_coverage": total_covered / total_facts if total_facts else 0.0, "contradictions": contradictions,
+            "unparsed": unparsed, "unparsed_ids": unparsed_ids,
+            "refused_answerable": len(refused_ids), "refused_answerable_ids": refused_ids,
+            "correct_of_answerable": counts["correct"] / (len(to_judge) + len(refused_ids)),
+            "per_question": per_question, "usage": usage}
