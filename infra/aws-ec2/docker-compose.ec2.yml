@@ -1,0 +1,146 @@
+# Runs on the EC2 instance only (not local dev -- scripts/local_stack.sh + infra/docker-compose.yml stay
+# the local workflow, unchanged). Build context is the repo ROOT for every image except pgvector, matching
+# each Dockerfile's own header comment (uv workspace resolution needs every member's pyproject.toml present).
+# Requires docker/Dockerfile.workspace-service, docker/Dockerfile.retrieve, docker/Dockerfile.refresh
+# (PR #52) and RAG_BIND_HOST support (same PR) -- without it, no service is reachable from another
+# container's network namespace. Depends on PR #52 merging before this is ever run.
+#
+# No ECS task networking, no Service Connect, no ALB: Compose's own bridge network gives every service
+# the other's container name as a resolvable hostname, which is what RETRIEVE_URL/LLM_URL/ANSWER_URL below
+# rely on -- the same env vars local_stack.sh sets to 127.0.0.1:<port>, just pointed at container names here.
+
+services:
+  pgvector:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag
+      POSTGRES_DB: rag
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    restart: unless-stopped
+    # No host port mapping: only containers on this compose network reach Postgres, matching
+    # infra/docker-compose.yml's 127.0.0.1-only binding in spirit (nothing public can reach it).
+
+  retrieve:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.retrieve
+      args: { SERVICE_PORT: "8001", RETRIEVE_MODE: "hybrid" }
+    environment:
+      DATABASE_URL: postgresql+asyncpg://rag:rag@pgvector:5432/rag
+      DATA_DIR: /data
+      RETRIEVE_PRINCIPAL: ${RETRIEVE_PRINCIPAL:-open}
+      RETRIEVE_ACL_MAX_AGE_S: ${RETRIEVE_ACL_MAX_AGE_S:-3600}
+      ACL_PSEUDONYM_KEY: ${ACL_PSEUDONYM_KEY}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-}
+      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT:-}
+      LANGSMITH_WORKSPACE_ID: ${LANGSMITH_WORKSPACE_ID:-}
+      LANGSMITH_PAYLOAD: ${LANGSMITH_PAYLOAD:-ids}
+      HF_HOME: /hf-cache
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-}
+      TRANSFORMERS_OFFLINE: ${TRANSFORMERS_OFFLINE:-}
+      TOKENIZERS_PARALLELISM: ${TOKENIZERS_PARALLELISM:-false}
+    volumes: ["ragdata:/data", "hfcache:/hf-cache"]
+    depends_on: [pgvector]
+    restart: unless-stopped
+
+  llm:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.workspace-service
+      args: { SERVICE_PACKAGE: rag-llm, SERVICE_MODULE: llm, SERVICE_PORT: "8002" }
+    environment:
+      RAG_BIND_HOST: "0.0.0.0"
+      AWS_REGION: ${AWS_REGION}
+      BEDROCK_MODEL_ID: ${BEDROCK_MODEL_ID}
+      BEDROCK_MODEL_ID_JUDGE: ${BEDROCK_MODEL_ID_JUDGE:-}
+      LLM_ALLOW_NON_EU: ${LLM_ALLOW_NON_EU:-}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-}
+      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT:-}
+      LANGSMITH_PAYLOAD: ${LANGSMITH_PAYLOAD:-ids}
+    restart: unless-stopped
+    # Credentials: boto3's default chain finds the EC2 instance role (aws_iam_role.instance in main.tf)
+    # automatically -- no AWS_ACCESS_KEY_ID/SECRET in this file or the .env, by design (same as llm's
+    # README already documents for the ECS/ambient-role case).
+
+  answer:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.workspace-service
+      args: { SERVICE_PACKAGE: rag-answer, SERVICE_MODULE: answer, SERVICE_PORT: "8003" }
+    environment:
+      RAG_BIND_HOST: "0.0.0.0"
+      RETRIEVE_URL: http://retrieve:8001
+      LLM_URL: http://llm:8002
+      DATA_DIR: /data
+      ANSWER_MIN_SCORE: ${ANSWER_MIN_SCORE:-}
+      ANSWER_TOP: ${ANSWER_TOP:-8}
+      ANSWER_MAX_TOKENS: ${ANSWER_MAX_TOKENS:-}
+      ANSWER_CONTEXT_CHARS: ${ANSWER_CONTEXT_CHARS:-}
+      ANSWER_RETRIEVE_TIMEOUT_S: ${ANSWER_RETRIEVE_TIMEOUT_S:-}
+      ANSWER_LLM_TIMEOUT_S: ${ANSWER_LLM_TIMEOUT_S:-}
+      LANGSMITH_TRACING: ${LANGSMITH_TRACING:-false}
+      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
+      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-}
+      LANGSMITH_ENDPOINT: ${LANGSMITH_ENDPOINT:-}
+      LANGSMITH_PAYLOAD: ${LANGSMITH_PAYLOAD:-ids}
+    volumes: ["ragdata:/data"]
+    depends_on: [retrieve, llm]
+    restart: unless-stopped
+
+  chat:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.workspace-service
+      args: { SERVICE_PACKAGE: rag-chat, SERVICE_MODULE: chat, SERVICE_PORT: "8004" }
+    environment:
+      RAG_BIND_HOST: "0.0.0.0"
+      ANSWER_URL: http://answer:8003
+      CHAT_USER_REF: ${CHAT_USER_REF:-local}
+      CONFLUENCE_BASE_URL: ${CONFLUENCE_BASE_URL}
+    ports:
+      - "8004:8004" # the only app port exposed to the host; security group restricts it to chat_allowed_cidr
+    depends_on: [answer]
+    restart: unless-stopped
+
+  refresh:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile.refresh
+      args: { SERVICE_PORT: "8005" }
+    environment:
+      RAG_BIND_HOST: "0.0.0.0"
+      CONFLUENCE_BASE_URL: ${CONFLUENCE_BASE_URL}
+      CONFLUENCE_EMAIL: ${CONFLUENCE_EMAIL}
+      CONFLUENCE_API_TOKEN: ${CONFLUENCE_API_TOKEN}
+      CONFLUENCE_SPACE_ID: ${CONFLUENCE_SPACE_ID}
+      INGEST_DELTA_OVERLAP_S: ${INGEST_DELTA_OVERLAP_S:-}
+      DATA_DIR: /data
+      DATABASE_URL: postgresql+asyncpg://rag:rag@pgvector:5432/rag
+      REFRESH_ACL_INTERVAL_S: ${REFRESH_ACL_INTERVAL_S:-}
+      REFRESH_DELTA_INTERVAL_S: ${REFRESH_DELTA_INTERVAL_S:-}
+      REFRESH_DELTA_OFFSET_S: ${REFRESH_DELTA_OFFSET_S:-}
+      REFRESH_RECONCILE_AT: ${REFRESH_RECONCILE_AT:-}
+      REFRESH_SLO_P95_S: ${REFRESH_SLO_P95_S:-}
+      HF_HOME: /hf-cache
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-}
+      TRANSFORMERS_OFFLINE: ${TRANSFORMERS_OFFLINE:-}
+      TOKENIZERS_PARALLELISM: ${TOKENIZERS_PARALLELISM:-false}
+    volumes: ["ragdata:/data", "hfcache:/hf-cache"]
+    depends_on: [pgvector]
+    restart: unless-stopped
+    # Single instance only (desired_count=1 equivalent): refresh's lock is a flock on $DATA_DIR/refresh/.lock,
+    # which does not survive across hosts -- same constraint the ECS plan documents for its refresh task.
+    # That flock IS safe here specifically because this is one host / one kernel / one refresh container;
+    # it would not be if this service were ever scaled past 1.
+
+volumes:
+  pgdata:
+  ragdata: # DATA_DIR, shared between retrieve/answer/refresh via a named volume (not bind-mounted from
+           # the host, so no path assumptions about /opt/rag-confluence survive a container rebuild)
+  hfcache: # bge-small (and the reranker, if ever enabled) survive an image rebuild instead of
+           # re-downloading from HF Hub every time retrieve or refresh's embed child restarts
