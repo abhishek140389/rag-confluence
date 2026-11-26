@@ -7,6 +7,7 @@ Every non-2xx body is error.v1. One log line per request, never the body (bodies
 """
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -102,11 +103,15 @@ def _run(route: Route, body: bytes, request_id: str, headers: Mapping[str, str] 
     return 200, resp, request_id
 
 
-def make_server(routes: dict[str, Route], host: str = "127.0.0.1", port: int = 0, threaded: bool = False,
+def make_server(routes: dict[str, Route], host: str | None = None, port: int = 0, threaded: bool = False,
                 service: str = "svc", timeout: float = 10) -> HTTPServer:
     """Bound but not yet serving. Loopback by default: there is no auth in the local-first setup.
+    An explicit `host` always wins; otherwise RAG_BIND_HOST (unset means 127.0.0.1, still loopback).
+    Only ever widen this via RAG_BIND_HOST in a network the deployer already trusts (e.g. inside a
+    VPC's private subnets, as infra/aws does) -- there is still no auth in front of these routes.
     `timeout` (seconds) bounds every socket read so a stalled client cannot hold a handler forever.
     Threaded mode has no cap on thread count: fine on loopback, do not expose it."""
+    resolved_host = host if host is not None else os.environ.get("RAG_BIND_HOST", "127.0.0.1")
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, status: int, out: dict, close: bool) -> None:
             data = json.dumps(out).encode()
@@ -146,10 +151,10 @@ def make_server(routes: dict[str, Route], host: str = "127.0.0.1", port: int = 0
             pass
 
     Handler.timeout = timeout
-    return (ThreadingHTTPServer if threaded else HTTPServer)((host, port), Handler)
+    return (ThreadingHTTPServer if threaded else HTTPServer)((resolved_host, port), Handler)
 
 
-def serve(routes: dict[str, Route], host: str = "127.0.0.1", port: int = 8000, threaded: bool = False,
+def serve(routes: dict[str, Route], host: str | None = None, port: int = 8000, threaded: bool = False,
           service: str = "svc") -> None:
     """Blocks until Ctrl-C. threaded=False for services holding non-thread-safe models (retrieve)."""
     server = make_server(routes, host, port, threaded, service)

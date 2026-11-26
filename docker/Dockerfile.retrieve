@@ -1,0 +1,25 @@
+# retrieve is its own uv workspace (services/retrieve/uv.lock, [tool.uv.workspace] members = []),
+# kept separate on purpose so the embedding/reranker model libraries don't slow every other
+# service's imports (see CLAUDE.md). Its local path deps (rag-common, rag-store) resolve via
+# ../../libs/..., so the build context is still the REPO ROOT (docker build -f
+# docker/Dockerfile.retrieve .), not services/retrieve.
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+COPY libs ./libs
+COPY services/retrieve ./services/retrieve
+COPY contracts ./contracts
+
+ENV RAG_CONTRACTS_DIR=/app/contracts \
+    RAG_BIND_HOST=0.0.0.0 \
+    UV_COMPILE_BYTECODE=1
+
+WORKDIR /app/services/retrieve
+RUN uv sync --frozen
+
+ARG SERVICE_PORT=8001
+ARG RETRIEVE_MODE=hybrid
+ENV SERVICE_PORT=${SERVICE_PORT} RETRIEVE_MODE=${RETRIEVE_MODE}
+EXPOSE ${SERVICE_PORT}
+CMD ["sh", "-c", "uv run --frozen python -m retrieve serve --mode ${RETRIEVE_MODE} --port ${SERVICE_PORT}"]

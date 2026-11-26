@@ -183,6 +183,33 @@ def test_serve_loopback_round_trip():
         t.join(2)
 
 
+def test_bind_host_defaults_to_loopback_when_env_unset(monkeypatch):
+    monkeypatch.delenv("RAG_BIND_HOST", raising=False)
+    server = make_server(llm_routes(lambda r: r), port=0)
+    try:
+        assert server.server_address[0] == "127.0.0.1"
+    finally:
+        server.server_close()
+
+
+def test_bind_host_env_override_widens_the_bind_address(monkeypatch):
+    monkeypatch.setenv("RAG_BIND_HOST", "0.0.0.0")
+    server = make_server(llm_routes(lambda r: r), port=0)
+    try:
+        assert server.server_address[0] == "0.0.0.0"
+    finally:
+        server.server_close()
+
+
+def test_bind_host_explicit_argument_wins_over_env(monkeypatch):
+    monkeypatch.setenv("RAG_BIND_HOST", "0.0.0.0")
+    server = make_server(llm_routes(lambda r: r), host="127.0.0.1", port=0)
+    try:
+        assert server.server_address[0] == "127.0.0.1"
+    finally:
+        server.server_close()
+
+
 # hardening ---------------------------------------------------------------
 
 def raw_exchange(port, payload: bytes) -> bytes:

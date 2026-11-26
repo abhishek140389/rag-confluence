@@ -1,0 +1,41 @@
+# refresh is not a thin HTTP wrapper like the other four: services/refresh/src/refresh/runner.py's
+# stage_argv() shells out to `uv run --package rag-<stage> python -m <stage>` for ingest/parse/
+# extract/chunk (root workspace) and to a plain `uv run --frozen python -m embed` from
+# services/embed (embed's own separate workspace, per CLAUDE.md "embed has its own venv") -- so
+# this image needs the WHOLE repo present at runtime, plus a working `uv` binary in PATH, not just
+# refresh's own package. Both workspaces are pre-synced at build time so no stage's first
+# invocation needs network access to PyPI at runtime (only Confluence and Bedrock do).
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+# extract's OCR stage (pytesseract) shells out to the tesseract binary -- it isn't pulled in by
+# `uv sync`, pip only installs the Python wrapper. English + Finnish language packs match the
+# README's documented OCR coverage ("English and Finnish OCR only").
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      tesseract-ocr tesseract-ocr-eng tesseract-ocr-fin \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+COPY libs ./libs
+COPY services ./services
+COPY contracts ./contracts
+
+ENV RAG_CONTRACTS_DIR=/app/contracts \
+    RAG_BIND_HOST=0.0.0.0 \
+    RAG_ROOT=/app \
+    UV_COMPILE_BYTECODE=1
+
+# Root workspace: every stage refresh drives except embed (ingest, parse, extract, chunk) plus
+# refresh's own package.
+RUN uv sync --frozen --all-packages
+
+# embed's own separate workspace (excluded from the root one), pre-synced the same way.
+WORKDIR /app/services/embed
+RUN uv sync --frozen
+WORKDIR /app
+
+ARG SERVICE_PORT=8005
+ENV SERVICE_PORT=${SERVICE_PORT}
+EXPOSE ${SERVICE_PORT}
+CMD ["sh", "-c", "uv run --frozen --package rag-refresh python -m refresh serve --port $SERVICE_PORT"]

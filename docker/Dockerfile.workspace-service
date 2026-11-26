@@ -1,0 +1,31 @@
+# Shared image for the three plain root-workspace HTTP services: llm, answer, chat. (retrieve and
+# refresh have their own Dockerfiles -- retrieve because it's its own uv workspace with a separate
+# lockfile, per CLAUDE.md "embed and retrieve have their own venvs"; refresh because it needs the
+# whole repo plus a working `uv` binary at runtime to shell out to every pipeline stage.)
+#
+# Build from the REPO ROOT (docker build -f docker/Dockerfile.workspace-service .), not this
+# directory: `uv sync --package X` needs every workspace member's pyproject.toml present to
+# resolve the lockfile graph, even though only X's own dependencies get installed.
+FROM python:3.12-slim
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+COPY libs ./libs
+COPY services ./services
+COPY contracts ./contracts
+
+ARG SERVICE_PACKAGE
+ARG SERVICE_MODULE
+ARG SERVICE_PORT
+ENV SERVICE_PACKAGE=${SERVICE_PACKAGE} \
+    SERVICE_MODULE=${SERVICE_MODULE} \
+    SERVICE_PORT=${SERVICE_PORT} \
+    RAG_CONTRACTS_DIR=/app/contracts \
+    UV_COMPILE_BYTECODE=1
+
+# --frozen: never touch uv.lock at build time, only install exactly what it already pins.
+RUN uv sync --frozen --package ${SERVICE_PACKAGE}
+
+EXPOSE ${SERVICE_PORT}
+CMD ["sh", "-c", "uv run --frozen --package $SERVICE_PACKAGE python -m $SERVICE_MODULE serve --port $SERVICE_PORT"]
